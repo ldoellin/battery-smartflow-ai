@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from typing import Any
 
 import voluptuous as vol
@@ -24,6 +26,17 @@ from .const import (
     CONF_GRID_POWER_ENTITY,
     CONF_GRID_IMPORT_ENTITY,
     CONF_GRID_EXPORT_ENTITY,
+    CONF_GRID_FAST_ENTITY,
+    CONF_ZENSDK_HOST,
+    CONF_SOC_ENTITY_2,
+    CONF_AC_MODE_ENTITY_2,
+    CONF_INPUT_LIMIT_ENTITY_2,
+    CONF_OUTPUT_LIMIT_ENTITY_2,
+    CONF_BATTERY_AC_POWER_ENTITY_2,
+    CONF_SOC_LIMIT_ENTITY_2,
+    CONF_ZENSDK_HOST_2,
+    DEVICE_2_KEYS,
+    DEVICE_2_REQUIRED,
     GRID_MODE_NONE,
     GRID_MODE_SINGLE,
     GRID_MODE_SPLIT,
@@ -50,6 +63,17 @@ from .const import (
 
 from .device_profiles import DEVICE_PROFILES, PROFILE_OVERRIDE_FIELDS
 
+
+def _normalize_host(value: str | None) -> str:
+    """zenSDK-Host: Leerzeichen, Schema (http://) und Pfad entfernen, nur Host/IP behalten."""
+    host = (value or "").strip()
+    for prefix in ("http://", "https://"):
+        if host.lower().startswith(prefix):
+            host = host[len(prefix):]
+    return host.split("/", 1)[0].strip()
+
+
+_LOGGER = logging.getLogger(__name__)
 
 class ZendureSmartFlowConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Config flow for Battery SmartFlow AI."""
@@ -123,6 +147,25 @@ class ZendureSmartFlowConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if not self._user_input.get(CONF_ADDITIONAL_BATTERY_POWER_ENTITY):
                 self._user_input.pop(CONF_ADDITIONAL_BATTERY_POWER_ENTITY, None)
 
+            if not user_input.get(CONF_GRID_FAST_ENTITY):
+                self._user_input.pop(CONF_GRID_FAST_ENTITY, None)
+
+            # Gerät 2 (Phase 6): nur ganz oder gar nicht
+            filled = [k for k in DEVICE_2_REQUIRED if user_input.get(k)]
+            if filled and len(filled) != len(DEVICE_2_REQUIRED):
+                errors["base"] = "device_2_incomplete"
+            host_2 = _normalize_host(user_input.get(CONF_ZENSDK_HOST_2))
+            if host_2:
+                self._user_input[CONF_ZENSDK_HOST_2] = host_2
+            else:
+                self._user_input.pop(CONF_ZENSDK_HOST_2, None)
+
+            host = _normalize_host(user_input.get(CONF_ZENSDK_HOST))
+            if host:
+                self._user_input[CONF_ZENSDK_HOST] = host
+            else:
+                self._user_input.pop(CONF_ZENSDK_HOST, None)
+
             if grid_mode != GRID_MODE_SINGLE:
                 self._user_input.pop(CONF_GRID_POWER_ENTITY, None)
 
@@ -167,6 +210,34 @@ class ZendureSmartFlowConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             cleaned = dict(self._user_input)
             cleaned.update(user_input)
+
+            # Feld geleert → explizit None schreiben. data_updates wird in entry.data
+            # gemischt, ein bloßes Entfernen des Schlüssels ließe den alten Wert stehen.
+            if not user_input.get(CONF_GRID_FAST_ENTITY):
+                cleaned[CONF_GRID_FAST_ENTITY] = None
+
+            # Wie oben: geleertes Feld explizit auf None, sonst bliebe der alte Host stehen
+            cleaned[CONF_ZENSDK_HOST] = _normalize_host(user_input.get(CONF_ZENSDK_HOST)) or None
+
+            # Gerät 2 (Phase 6): geleerte Felder explizit None; nur teilweise ausgefüllt
+            # ist ein Fehler (sonst bliebe Gerät 2 still aus)
+            for key in DEVICE_2_KEYS:
+                cleaned[key] = user_input.get(key) or None
+            cleaned[CONF_ZENSDK_HOST_2] = _normalize_host(user_input.get(CONF_ZENSDK_HOST_2)) or None
+            filled = [k for k in DEVICE_2_REQUIRED if cleaned.get(k)]
+            if filled and len(filled) != len(DEVICE_2_REQUIRED):
+                errors["base"] = "device_2_incomplete"
+
+            # Gerät 2 entfernt: dessen Output auf 0, sonst führe es den letzten Sollwert
+            # ungeregelt weiter (Rückfall Phase 8)
+            old_out_2 = entry.data.get(CONF_OUTPUT_LIMIT_ENTITY_2)
+            if not errors and old_out_2 and not cleaned.get(CONF_OUTPUT_LIMIT_ENTITY_2):
+                try:
+                    await self.hass.services.async_call(
+                        "number", "set_value", {"entity_id": old_out_2, "value": 0}, blocking=True,
+                    )
+                except Exception:  # noqa: BLE001
+                    _LOGGER.warning("Gerät 2 entfernt: Output-Limit %s nicht auf 0 gesetzt", old_out_2)
 
             if grid_mode != GRID_MODE_SINGLE:
                 cleaned.pop(CONF_GRID_POWER_ENTITY, None)
@@ -595,6 +666,44 @@ class ZendureSmartFlowConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             ] = selector.EntitySelector(
                 selector.EntitySelectorConfig(domain="sensor")
             )
+
+        if grid_mode in (GRID_MODE_SINGLE, GRID_MODE_SPLIT):
+            # Optional: schneller Netzsensor mit Vorrang; die Sensoren oben bleiben Rückfall
+            schema[
+                vol.Optional(
+                    CONF_GRID_FAST_ENTITY,
+                    description={"suggested_value": _val(CONF_GRID_FAST_ENTITY)},
+                )
+            ] = selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="sensor")
+            )
+
+        # Optional: IP des Zendure-Geräts; aktiviert den Wächter für smartMode (zenSDK)
+        schema[
+            vol.Optional(
+                CONF_ZENSDK_HOST,
+                description={"suggested_value": _val(CONF_ZENSDK_HOST)},
+            )
+        ] = selector.TextSelector()
+
+        # Gerät 2 (Phase 6, optional): aktiv nur mit allen Pflichtfeldern
+        for key, domain in (
+            (CONF_SOC_ENTITY_2, "sensor"),
+            (CONF_AC_MODE_ENTITY_2, "select"),
+            (CONF_INPUT_LIMIT_ENTITY_2, "number"),
+            (CONF_OUTPUT_LIMIT_ENTITY_2, "number"),
+            (CONF_BATTERY_AC_POWER_ENTITY_2, "sensor"),
+            (CONF_SOC_LIMIT_ENTITY_2, "sensor"),
+        ):
+            schema[
+                vol.Optional(key, description={"suggested_value": _val(key)})
+            ] = selector.EntitySelector(selector.EntitySelectorConfig(domain=domain))
+        schema[
+            vol.Optional(
+                CONF_ZENSDK_HOST_2,
+                description={"suggested_value": _val(CONF_ZENSDK_HOST_2)},
+            )
+        ] = selector.TextSelector()
 
         return vol.Schema(schema)
 

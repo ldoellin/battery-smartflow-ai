@@ -56,6 +56,23 @@ CONF_GRID_MODE = "grid_mode"
 CONF_GRID_POWER_ENTITY = "grid_power_entity"      # +import / -export
 CONF_GRID_IMPORT_ENTITY = "grid_import_entity"    # import W
 CONF_GRID_EXPORT_ENTITY = "grid_export_entity"    # export W
+CONF_GRID_FAST_ENTITY = "grid_fast_entity"        # optional: schneller Netzsensor, +import / -export
+CONF_ZENSDK_HOST = "zensdk_host"                  # optional: IP des Zendure-Geräts (zenSDK), Wächter smartMode
+
+# Gerät 2 (Phase 6, optional): aktiv nur, wenn SoC, AC-Modus, Input-, Output-Limit
+# und Batterieleistung gesetzt sind
+CONF_SOC_ENTITY_2 = "soc_entity_2"
+CONF_AC_MODE_ENTITY_2 = "ac_mode_entity_2"
+CONF_INPUT_LIMIT_ENTITY_2 = "input_limit_entity_2"
+CONF_OUTPUT_LIMIT_ENTITY_2 = "output_limit_entity_2"
+CONF_BATTERY_AC_POWER_ENTITY_2 = "battery_ac_power_entity_2"
+CONF_SOC_LIMIT_ENTITY_2 = "soc_limit_entity_2"
+CONF_ZENSDK_HOST_2 = "zensdk_host_2"
+DEVICE_2_REQUIRED = (
+    CONF_SOC_ENTITY_2, CONF_AC_MODE_ENTITY_2, CONF_INPUT_LIMIT_ENTITY_2,
+    CONF_OUTPUT_LIMIT_ENTITY_2, CONF_BATTERY_AC_POWER_ENTITY_2,
+)
+DEVICE_2_KEYS = DEVICE_2_REQUIRED + (CONF_SOC_LIMIT_ENTITY_2, CONF_ZENSDK_HOST_2)
 
 # --- Config entry keys ---
 CONF_PACK_CAPACITY_KWH = "pack_capacity_kwh"
@@ -101,6 +118,12 @@ DEFAULT_NIGHTTIME_CONSUMPTION_W  = 500   # Watt (Nacht + Brücke 05–08 Uhr)
 SETTING_PV_OPTIMISM_FACTOR       = "pv_optimism_factor"   # PV-Skalierung für Nachtlade-Mengenkalkulation
 DEFAULT_PV_OPTIMISM_FACTOR       = 1.5    # P10 × 1.5 → konservativere Nachtladung (Spielraum für PV)
 DEFAULT_WALLBOX_BLOCK_ENABLED    = 1.0     # Standard: Entladung bei Schnellladen verhindern
+# BYD-Mindest-SoC nach der Nachtladung: Reserve, damit die BYD morgens Lastspitzen
+# über der Zendure-Maximalleistung (2400 W) mit abfangen kann.
+BYD_NIGHT_MIN_SOC = 10.0
+# Max. BYD-Netzladeleistung im Nachtfenster (4.4.25): SBS hängt mit der WP auf L1,
+# SLS 50 A je Phase → 3000 W statt 3600 W lassen Reserve für Warmwasser (~3,8 kW).
+BYD_NIGHT_MAX_CHARGE_W = 3000
 DEFAULT_PV_DAILY_YIELD_FALLBACK_KWH = 25.0  # Fallback wenn kein Solcast + keine History
 DEFAULT_EVENING_CONSUMPTION_W    = 500   # Watt (18–24 Uhr, 6h → 3 kWh; entspricht bisherigem bridge_kwh×2)
 

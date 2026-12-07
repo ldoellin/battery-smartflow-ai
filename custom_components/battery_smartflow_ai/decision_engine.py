@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import logging
 import statistics
 from dataclasses import dataclass
@@ -26,6 +27,22 @@ class PricePoint:
     start: datetime
     end: datetime
     price: float
+
+
+# Anteil am höchsten künftigen Preis, ab dem ein Slot für die adaptive Planung
+# als Peak gilt (oberes Preisniveau).
+PLANNING_PEAK_TIER_RATIO = 0.95
+
+
+def _peak_block_starts(slots: List[PricePoint]) -> List[datetime]:
+    """Startzeiten zusammenhängender Peak-Blöcke (Slot.start == vorheriges Slot.end)."""
+    starts: List[datetime] = []
+    prev_end: Optional[datetime] = None
+    for slot in sorted(slots, key=lambda p: p.start):
+        if prev_end is None or slot.start > prev_end:
+            starts.append(slot.start)
+        prev_end = slot.end if prev_end is None else max(prev_end, slot.end)
+    return starts
 
 
 @dataclass
@@ -66,6 +83,8 @@ class DecisionContext:
 
     # Zusatzakku + Wallbox Koordination
     additional_battery_charge_w: float = 0.0
+    byd_discharge_block: Optional[bool] = None   # None = alte Regel (charge_w > 30 W)
+    byd_charge_soft_w: float = 0.0               # kleine BYD-Ladung, zählt im Entladeregler wie Einspeisung
     additional_battery_discharge_w: float = 0.0
     wallbox_active_w: float = 0.0
     wallbox_block_enabled: bool = True   # Entladung bei Schnellladen verhindern (Schalter)
@@ -90,6 +109,88 @@ class DecisionContext:
     grid_protect_active: bool = False     # teures Peak-Fenster 15–20 (Modul 3)
     cover_cap_w: float = 0.0              # Entlade-Cap für Eigenverbrauch (0 = nicht decken / Reserve sparen)
     cover_breakeven: Optional[float] = None  # Decken lohnt erst über diesem Preis (€/kWh)
+    calibration_due: bool = False         # Zendure-SoC-Kalibrierung bald fällig → im GO-Fenster auf 100 % laden
+    # Phase 6: SoC und Kapazität des fälligen Geräts (None = ein Gerät, dann ctx.soc)
+    calibration_soc: float | None = None
+    calibration_capacity_kwh: float | None = None
+    # Phase 6: niedrigster Geräte-SoC für die Notladung (None = ein Gerät, dann ctx.soc)
+    min_device_soc: float | None = None
+    # Höchstes Nachtladeziel dieser Nacht (gespeicherte Energie Zendure + BYD, kWh), solange
+    # noch nicht erreicht. None = kein Schutz aktiv. Verhindert, dass ein späteres Prognose-
+    # Update das Ziel mitten in der Nacht absenkt.
+    night_target_floor_kwh: Optional[float] = None
+    # Gemessene Entladeleistung des Zendure (W, ≥ 0); -1 = unbekannt (Anti-Windup aus)
+    zendure_discharge_measured_w: float = -1.0
+    # Notladung läuft (Hysterese, 4.4.21): bleibt aktiv bis emergency_soc + Freigabe-Abstand
+    emergency_latched: bool = False
+    # Grund der letzten Engine-Entscheidung; PvRule übernimmt prev_charge_w nur aus eigener Ladung
+    prev_reason: Optional[str] = None
+
+
+# Entscheidungen, deren Output delta_discharge regelt: Läuft eine davon, wird Einspeisung
+# bzw. BYD-Ladung durch Absenken ausgeregelt statt durch Abbruch auf 0 W.
+REGULATED_DISCHARGE_REASONS = (
+    "grid_protect_discharge",
+    "self_consumption_discharge",
+    "adaptive_peak_discharge",
+    "very_expensive_force_discharge",
+)
+
+
+def regulated_discharge_running(prev_reason: Optional[str], prev_discharge_w: float) -> bool:
+    return prev_reason in REGULATED_DISCHARGE_REASONS and float(prev_discharge_w or 0.0) > 0.0
+
+
+# BYD-Ladung zwischen MIN und MAX zählt im Entladeregler wie Einspeisung (kein Sperren),
+# gesperrt wird über MAX oder nach MAX_TICKS Takten in Folge über MIN
+BYD_SOFT_MIN_W = 30.0
+BYD_SOFT_MAX_W = 300.0
+BYD_SOFT_MAX_TICKS = 6
+
+
+def byd_charge_block(
+    byd_charge_w: float,
+    ticks: int,
+    recently_large: bool,
+    discharging: bool,
+    byd_auto: bool,
+) -> tuple[bool, float]:
+    """Sperre der Zendure-Entladung wegen BYD-Ladung → (gesperrt, weicher Anteil in W).
+
+    Läuft die Entladung schon und steht der BYD auf Automatik, lädt er nur, weil der
+    Zendure überschwingt (Null-Einspeiseregelung des SMA). Dann zählt die BYD-Ladung in
+    voller Höhe wie Einspeisung, und delta_discharge senkt den Output um diesen Betrag.
+    Gesperrt wird nur, wenn der BYD trotzdem über BYD_SOFT_MAX_TICKS Takte weiterlädt.
+    Vorher sperrte schon eine Ladung über 300 W (oder kleine Ladung bis 300 s danach)
+    und setzte beide Geräte auf 0 W (07.12., 18:15/18:17: je ~2,5 kW Bezugsspitze).
+
+    Sonst gilt die alte Regel: gesperrt bei echter Ladung (groß, anhaltend, oder klein
+    innerhalb von 300 s nach großer Ladung)."""
+    small = byd_charge_w > BYD_SOFT_MIN_W
+    if discharging and byd_auto:
+        block = ticks > BYD_SOFT_MAX_TICKS
+    else:
+        block = (
+            byd_charge_w > BYD_SOFT_MAX_W
+            or (recently_large and small)
+            or ticks > BYD_SOFT_MAX_TICKS
+        )
+    return block, (0.0 if block else byd_charge_w)
+
+
+# Freigabe-Abstand der Notladung über emergency_soc (Prozentpunkte)
+EMERGENCY_RELEASE_MARGIN = 2.0
+
+
+def emergency_needed(ctx: "DecisionContext") -> bool:
+    """Notladung mit Hysterese: Start bei soc ≤ emergency_soc, Ende erst bei
+    soc ≥ emergency_soc + EMERGENCY_RELEASE_MARGIN. Ohne Hysterese endete sie beim
+    ersten Prozent darüber, und PvRule fuhr die Ladeleistung danach aus dem Netz
+    herunter (29.11., 18:12–18:21 zum Spitzenpreis)."""
+    soc = ctx.min_device_soc if ctx.min_device_soc is not None else ctx.soc
+    if soc <= ctx.emergency_soc:
+        return True
+    return ctx.emergency_latched and soc < ctx.emergency_soc + EMERGENCY_RELEASE_MARGIN
 
 
 @dataclass(frozen=True)
@@ -120,9 +221,12 @@ class NightEnergyAssessment:
     battery_at_18: float = 0.0
     evening_need: float = 0.0
     day_target_covered: bool = True   # PV-bewusstes Tagesziel inkl. Peak-Fenster ab 15 Uhr erreicht
+    target_total_kwh: float = 0.0     # Ziel als gespeicherte Energie = battery_usable + charge_needed
 
 
-def _pv_aware_day_target_kwh(ctx: "DecisionContext", total_max_kwh: float) -> Optional[float]:
+def _pv_aware_day_target_kwh(
+    ctx: "DecisionContext", total_max_kwh: float, include_night: bool = True
+) -> Optional[float]:
     """PV-bewusstes Energieziel für den gesamten Tag (Bridge + Peak-Fenster ab 15 Uhr).
 
     Gemeinsame Formel für NightWindowController.assess() (lädt im GO-Fenster
@@ -130,20 +234,35 @@ def _pv_aware_day_target_kwh(ctx: "DecisionContext", total_max_kwh: float) -> Op
     DecisionEngine._calc_pv_aware_zendure_target_soc (PlanningRule-Zielwert) —
     eine Quelle der Wahrheit statt zwei Implementierungen.
 
-        target_total = min(total_max_kwh; bridge_kwh + nighttime_kwh
-                            + max(0; daily_consumption_kwh - pv_for_battery))
+        evening_need  = evening_consumption_w / 1000 × 6h
+        pv_effective  = pv_forecast_kwh × pv_optimism_factor
+        target_total  = min(total_max_kwh; bridge_kwh + nighttime_kwh
+                             + max(0; (pv_self_consumption_kwh + evening_need) - pv_effective))
 
-    Reicht die PV-Prognose für den Tagesverbrauch, ist target_total ≈ bridge_kwh
-    (kein zusätzlicher Effekt). Nur bei PV-Defizit verlangt es mehr Nachtladung.
+    bridge_kwh/nighttime_kwh decken Nacht+Brücke (00–08 Uhr) bereits ab — hier wird
+    nur der Tag+Abend-Bedarf (08–24 Uhr) gegen die volle PV-Prognose (mit
+    Optimismus-Faktor) verrechnet. Vorher wurde dafür `daily_consumption_kwh`
+    verwendet, das Nacht+Brücke intern nochmal enthielt → Doppelzählung, die auch
+    bei komfortabler PV-Prognose unnötige Netzladung erzwang (Analyse 2026-07-30).
+
+    Reicht die PV-Prognose für Tag + Abend, ist target_total = bridge_kwh +
+    nighttime_kwh (kein zusätzlicher Effekt). Nur bei echtem PV-Defizit verlangt
+    es mehr Nachtladung.
+
+    include_night=False lässt nighttime_kwh weg: Ladeziel im GO-Fenster, da der
+    Nachtverbrauch während Laden/Pause übers Netz läuft (nicht aus dem Akku).
 
     Gibt None zurück wenn PV-Feature deaktiviert ist (pv_forecast_kwh < 0).
     """
     if ctx.pv_forecast_kwh < 0:
         return None
-    pv_for_battery = max(0.0, ctx.pv_forecast_kwh - ctx.pv_self_consumption_kwh)
+    evening_need = ctx.evening_consumption_w / 1000.0 * 6.0
+    pv_effective = ctx.pv_forecast_kwh * ctx.pv_optimism_factor
+    day_evening_need = ctx.pv_self_consumption_kwh + evening_need
+    night_kwh = ctx.nighttime_kwh if include_night else 0.0
     return min(
         total_max_kwh,
-        ctx.bridge_kwh + ctx.nighttime_kwh + max(0.0, ctx.daily_consumption_kwh - pv_for_battery),
+        ctx.bridge_kwh + night_kwh + max(0.0, day_evening_need - pv_effective),
     )
 
 
@@ -166,7 +285,7 @@ class BaseRule:
 
 class EmergencyRule(BaseRule):
     def evaluate(self, engine, ctx):
-        if ctx.soc <= ctx.emergency_soc:
+        if emergency_needed(ctx):
             return DecisionResult(
                 action="emergency",
                 ac_mode="input",
@@ -186,8 +305,8 @@ class SelfConsumptionRule(BaseRule):
 
     - Vor dem teuren Fenster (15–20): nur Energie über der Peak-Reserve nutzen
       (sonst ``cover_cap_w = 0`` → aufsparen), Cap = max_discharge.
-    - Im Fenster: Cap = volle Geräteleistung; reicht die Energie nicht für den
-      Rest des Fensters, ist der Cap so gedeckelt, dass sie bis 20 Uhr reicht.
+    - Im Fenster: Cap = volle Geräteleistung, keine Rationierung bis 20 Uhr
+      (gleicher Preis im ganzen Fenster → Strecken bringt nichts).
     - Nach dem Fenster: frei decken bis soc_min.
 
     Höchste Priorität nach EmergencyRule (Akkuschutz bleibt vorrangig).
@@ -206,7 +325,22 @@ class SelfConsumptionRule(BaseRule):
         if engine._bridge_reserve_blocks_discharge(ctx):
             return None
         # Bereits Überschuss/Export → kein Netzbezug, nichts zu decken.
-        if engine._is_real_export(ctx):
+        # Ausnahme: Die Entladung läuft schon. Dann regelt delta_discharge die
+        # Einspeisung über EXPORT_GUARD aus (Output senken). Sonst fiel die Engine
+        # auf idle, beide Geräte gingen auf 0 W, und der Regler fing wieder bei 0 an
+        # (07.12., 17:30–18:00: taktende Last, jede Minute ~1,5 kW Bezugsspitze).
+        discharging = regulated_discharge_running(ctx.prev_reason, ctx.prev_discharge_w)
+        if not discharging and engine._is_real_export(ctx):
+            return None
+        # PV-Ladung läuft und der Bezug ist kleiner als die Ladeleistung: Weniger laden
+        # reicht, das regelt PvRule. Ein Wechsel auf Entladen stoppte die Ladung ganz.
+        # Dann ging der volle Überschuss ins Netz, und PvRule fing wieder bei 0 W an
+        # (05.12., 12:00–13:30: alle 2–3 Min, bis 2,8 kW Einspeisung).
+        if (
+            ctx.prev_reason == "pv_surplus_charge"
+            and ctx.prev_charge_w > 0.0
+            and ctx.grid_import_w <= ctx.prev_charge_w
+        ):
             return None
         if ctx.soc <= ctx.soc_min:
             return None
@@ -231,6 +365,12 @@ class SelfConsumptionRule(BaseRule):
 
 class PeakRule(BaseRule):
     def evaluate(self, engine, ctx):
+        # Peak-Reserve hat Vorrang: Mit Preisdaten heißt cover_cap_w = 0, dass der
+        # Coordinator die Energie für teurere Folge-Slots aufspart. Ein erzwungenes
+        # Entladen hier würde die Reserve vorzeitig leeren (29.11.: Tagespreis
+        # 0,326 € > Schwelle 0,29 €, SF1 bis 15 Uhr von 90 auf 22 % entladen).
+        if ctx.cover_breakeven is not None and ctx.cover_cap_w <= 0.0:
+            return None
         if engine._byd_blocks_discharge(ctx) or engine._wallbox_blocks_discharge(ctx):
             return None
         if engine._bridge_reserve_blocks_discharge(ctx):
@@ -294,7 +434,13 @@ class PvRule(BaseRule):
             return None
 
         if ctx.soc < ctx.soc_max:
-            charge_w = engine._delta_charge(ctx)
+            # Nur eigene PV-Ladung weiterregeln. Kam die Ladeleistung aus einer anderen
+            # Regel (Notladung, Nacht, Planung), startet PvRule bei 0 W, statt sie aus
+            # dem Netz langsam herunterzufahren (29.11.: 2,4 kW ohne PV, 4.4.21).
+            pv_ctx = ctx
+            if ctx.prev_reason != "pv_surplus_charge" and ctx.prev_charge_w > 0:
+                pv_ctx = dataclasses.replace(ctx, prev_charge_w=0.0)
+            charge_w = engine._delta_charge(pv_ctx)
 
             if charge_w > 0:
                 return DecisionResult(
@@ -310,6 +456,10 @@ class PvRule(BaseRule):
 
 class SummerRule(BaseRule):
     def evaluate(self, engine, ctx):
+        # Peak-Reserve hat Vorrang (wie PeakRule, 4.4.21): sonst entlädt der Sommer-
+        # Modus vor einem teureren Fenster bis soc_min.
+        if ctx.cover_breakeven is not None and ctx.cover_cap_w <= 0.0:
+            return None
         if (
             engine._byd_blocks_discharge(ctx)
             or engine._wallbox_blocks_discharge(ctx)
@@ -365,7 +515,7 @@ class ManualRule(BaseRule):
                 )
             # BYD lädt → kein Entladen (verhindert Energiekreis: BYD lädt, Zendure entlädt)
             # Brückenreserve fast erreicht → Entladung stoppen (Schutz für Morgenstunden)
-            if engine._byd_blocks_discharge(ctx) or engine._bridge_reserve_blocks_discharge(ctx):
+            if engine._byd_blocks_discharge(ctx, legacy=True) or engine._bridge_reserve_blocks_discharge(ctx):
                 return DecisionResult(
                     action="idle",
                     ac_mode="input",
@@ -484,7 +634,14 @@ class NightWindowController:
                 # (ac_mode=input während des Ladens) ohnehin nicht an.
                 charge_needed = max(0.0, ctx.bridge_kwh - battery_usable)
         elif not evening_covered:
-            charge_needed = max(0.0, evening_need - battery_at_18)
+            # Ladebedarf OHNE Nachtverbrauch: solange geladen/pausiert wird
+            # (ac_mode=input), läuft der Hausverbrauch 00–05 Uhr übers Netz und
+            # zehrt nicht am Akku. Mit nighttime_kwh würde um 00:00 der volle
+            # Nachtverbrauch als Ladebedarf gezählt → zu viel Ladung, Overflow
+            # in die BYD (Analyse 2026-11-01). evening_covered (inkl. Nacht)
+            # bleibt Schwelle für "Entladen erlaubt"; dazwischen = Pause.
+            battery_at_18_hold = min(total_capacity, battery_usable - ctx.bridge_kwh + pv_net)
+            charge_needed = max(0.0, evening_need - battery_at_18_hold)
         else:
             charge_needed = 0.0
 
@@ -493,12 +650,37 @@ class NightWindowController:
         # (PlanningRule). Verhindert, dass PlanningRule nach 5 Uhr zum teureren Tagespreis
         # nachladen muss, wenn die PV-Prognose den Tagesverbrauch nicht deckt. Bei
         # ausreichender PV-Prognose ≈ bridge_kwh (kein Effekt auf bestehendes Verhalten).
+        # day_target_covered (inkl. Nachtverbrauch) entscheidet, ob nachts entladen
+        # werden darf. Der Ladebedarf zählt den Nachtverbrauch dagegen nicht mit
+        # (läuft während Laden/Pause übers Netz, s. evening-Zweig oben).
         day_target_kwh = _pv_aware_day_target_kwh(ctx, total_capacity)
         day_target_covered = day_target_kwh is None or battery_usable >= day_target_kwh
         if day_target_kwh is not None and not day_target_covered:
-            charge_needed = max(charge_needed, day_target_kwh - battery_usable)
+            day_hold_kwh = _pv_aware_day_target_kwh(ctx, total_capacity, include_night=False)
+            charge_needed = max(charge_needed, day_hold_kwh - battery_usable)
+
+        # Absenkschutz: Ein einmal geplantes Nachtziel bleibt bestehen, bis es erreicht
+        # ist, auch wenn die PV-Prognose zwischendurch steigt (Solcast-Update 16.11.:
+        # 4,1 → 7,2 kWh um 02:24, BYD stoppte bei 35 % statt 71 %). Nicht gedeckt, bis
+        # das Ziel erreicht ist → weiter laden, nachts nicht entladen.
+        floor = ctx.night_target_floor_kwh
+        if floor is not None and floor - battery_usable > charge_needed:
+            charge_needed = floor - battery_usable
+            day_target_covered = False
 
         z_charge = min(max(0.0, z_capacity - z_usable), charge_needed)
+        if ctx.calibration_due:
+            # Kalibrierung: Zendure bis 100 % — BydManager pausiert die BYD-Entladung
+            # dadurch automatisch (z_charge >= 0.2), BYD-Overflow bleibt korrekt.
+            # Phase 6: nur das fällige Gerät (SoC und Kapazität des Geräts). Die
+            # Zielanzeige in byd_manager rechnet mit Mittel-SoC und Gesamtkapazität;
+            # das verfälscht nur die angezeigte Zendure-Ziel-SoC, nicht die Steuerung.
+            cal_soc = ctx.calibration_soc if ctx.calibration_soc is not None else ctx.soc
+            cal_cap = (
+                ctx.calibration_capacity_kwh
+                if ctx.calibration_capacity_kwh is not None else ctx.battery_capacity_kwh
+            )
+            z_charge = max(z_charge, max(0.0, (100.0 - cal_soc) / 100.0 * cal_cap))
 
         return NightEnergyAssessment(
             bridge_covered=bridge_covered,
@@ -509,6 +691,7 @@ class NightWindowController:
             projected_at_5=projected_at_5,
             battery_at_18=max(0.0, battery_at_18),  # Anzeige: kein negativer Energiewert
             evening_need=evening_need,
+            target_total_kwh=battery_usable + charge_needed,
         )
 
     # --------------------------------------------------
@@ -604,10 +787,11 @@ class NightWindowController:
 
         Constraints (in Priorität):
             1. Emergency            — Notladung
-            2. Ladebedarf vorhanden — Laden oder Pause (getrieben durch bridge/evening)
+            2. Kalibrierung fällig  — Laden auf 100 % (günstig statt zum Peak-Preis)
+            3. Ladebedarf vorhanden — Laden oder Pause (getrieben durch bridge/evening)
         """
         # 1. Emergency hat absolute Priorität — auch im Nachtfenster
-        if ctx.soc <= ctx.emergency_soc:
+        if emergency_needed(ctx):
             return DecisionResult(
                 action="emergency", ac_mode="input",
                 charge_w=min(ctx.max_charge_w, ctx.emergency_charge_w),
@@ -616,7 +800,29 @@ class NightWindowController:
                 layer="constraints",
             )
 
-        # 2. Energie-Physik: Brücke, Abend oder Tagesziel (Peak ab 15 Uhr) nicht gedeckt
+        # 2. Kalibrierung bald fällig: jetzt im GO-Fenster auf 100 % laden. Erreicht der
+        #    Akku 100 %, setzt die Firmware den 30-Tage-Zähler zurück — sonst erzwingt sie
+        #    die Kalibrierung selbst und lädt dann ggf. zum Peak-Preis (z.B. 17–20 Uhr).
+        #    calibration_due wird bei 100 % automatisch False (next_calibration +30 Tage).
+        cal_soc = ctx.calibration_soc if ctx.calibration_soc is not None else ctx.soc
+        if ctx.calibration_due and cal_soc < 100.0:
+            if engine._byd_blocks_charge(ctx):
+                return DecisionResult(
+                    action="idle", ac_mode="input",
+                    charge_w=0.0, discharge_w=0.0,
+                    reason="night_charge_byd_discharging",
+                    layer="constraints",
+                )
+            if ctx.max_charge_w > 0:
+                return DecisionResult(
+                    action="charge", ac_mode="input",
+                    charge_w=ctx.max_charge_w, discharge_w=0.0,
+                    reason="night_charge_calibration",
+                    target_soc=100.0,
+                    layer="constraints",
+                )
+
+        # 3. Energie-Physik: Brücke, Abend oder Tagesziel (Peak ab 15 Uhr) nicht gedeckt
         needs_charge = not a.bridge_covered or not a.evening_covered or not a.day_target_covered
         if needs_charge:
             # Lade-Guard: BYD entlädt gerade → kein Energiekreislauf (Charge-Constraint)
@@ -695,7 +901,7 @@ class NightWindowController:
                 reason="night_guard_wallbox",
                 layer="guards",
             )
-        if engine._byd_blocks_discharge(ctx):
+        if engine._byd_blocks_discharge(ctx, legacy=True):
             return DecisionResult(
                 action="idle", ac_mode="input",
                 charge_w=0.0, discharge_w=0.0,
@@ -785,9 +991,19 @@ class DecisionEngine:
         net = ctx.grid_import_w - ctx.grid_export_w
         return net < -self._EXPORT_THRESHOLD_W
 
-    def _byd_blocks_discharge(self, ctx: DecisionContext) -> bool:
+    def _byd_blocks_discharge(self, ctx: DecisionContext, legacy: bool = False) -> bool:
         """BYD lädt → Zendure darf nicht entladen (Energie-Loop verhindern).
-        Schwellwert 30 W filtert Restwerte beim Pausieren und Messrauschen heraus."""
+        Schwellwert 30 W filtert Restwerte beim Pausieren und Messrauschen heraus.
+
+        legacy=True erzwingt die alte Regel (hysteresegefilterte Ladung > 30 W). Sie
+        gilt für Pfade, die nichts ausregeln oder unverändert bleiben sollen:
+        Konstant-Entladung mit fester Leistung und der Nacht-Guard (00–05 Uhr).
+
+        Liefert der Coordinator byd_discharge_block, gilt dessen Urteil: gesperrt
+        wird nur bei echter BYD-Ladung (groß oder anhaltend). Kleine Ladung, mit
+        der der BYD Überschwingen des Zendure aufnimmt, regelt _delta_discharge aus."""
+        if not legacy and ctx.byd_discharge_block is not None:
+            return bool(ctx.byd_discharge_block)
         return float(ctx.additional_battery_charge_w or 0.0) > 30.0
 
     def _byd_blocks_charge(self, ctx: DecisionContext) -> bool:
@@ -844,14 +1060,26 @@ class DecisionEngine:
             prev_discharge_w=ctx.prev_discharge_w,
             prev_charge_w=ctx.prev_charge_w,
             profile=ctx.profile,
+            measured_discharge_w=(
+                ctx.zendure_discharge_measured_w
+                if ctx.zendure_discharge_measured_w >= 0.0
+                else None
+            ),
         )
 
+    def _discharge_power_ctx(self, ctx: DecisionContext) -> PowerContext:
+        """PowerContext für die Entladung: kleine BYD-Ladung zählt wie Einspeisung,
+        damit der Regler den Output um diesen Betrag zurücknimmt."""
+        pc = self._to_power_ctx(ctx)
+        pc.grid_export_w = float(pc.grid_export_w) + float(ctx.byd_charge_soft_w or 0.0)
+        return pc
+
     def _delta_discharge(self, ctx: DecisionContext) -> float:
-        return PowerController.delta_discharge(self._to_power_ctx(ctx))
+        return PowerController.delta_discharge(self._discharge_power_ctx(ctx))
 
     def _delta_discharge_capped(self, ctx: DecisionContext, cap_w: float) -> float:
         """Wie _delta_discharge, aber mit eigenem Entlade-Cap (Eigenverbrauchs-Budget)."""
-        pc = self._to_power_ctx(ctx)
+        pc = self._discharge_power_ctx(ctx)
         pc.max_discharge_w = float(cap_w)
         return PowerController.delta_discharge(pc)
 
@@ -911,8 +1139,9 @@ class DecisionEngine:
             byd_usable  = max(0; additional_battery_soc / 100 × additional_battery_capacity_kwh)
             z_capacity  = battery_capacity_kwh × (soc_max - soc_min) / 100
             total_max   = z_capacity + additional_battery_capacity_kwh
-            _pv_for_battery = max(0; pv_forecast_kwh - pv_self_consumption_kwh)
-            target_total = min(total_max; bridge_kwh + nighttime_kwh + max(0; daily_consumption_kwh - _pv_for_battery))
+            evening_need = evening_consumption_w / 1000 × 6h
+            pv_effective = pv_forecast_kwh × pv_optimism_factor
+            target_total = min(total_max; bridge_kwh + nighttime_kwh + max(0; (pv_self_consumption_kwh + evening_need) - pv_effective))
             charge_needed = max(0; target_total - (z_usable + byd_usable))
             z_charge    = min(z_capacity - z_usable; charge_needed)
             z_target_soc = min(soc_max; soc + z_charge / battery_capacity_kwh × 100)
@@ -1005,6 +1234,15 @@ class DecisionEngine:
         # ------------------------------------------------
         expected_peak_price = max(p.price for p in future_peaks)
 
+        # Planung zielt nur auf das obere Preisniveau (v4.4.12): Bei Stufentarifen
+        # (z.B. 10,4 / 22,4 / 32,6 / 39,9 ct) liegt der normale Tagespreis bereits
+        # über peak_threshold und würde sonst den "nächsten Peak" auf 07:00 ziehen
+        # → latest_start sofort erreicht → Netzladen zum Mischpreis.
+        future_peaks = [
+            p for p in future_peaks
+            if p.price >= expected_peak_price * PLANNING_PEAK_TIER_RATIO
+        ]
+
         # ------------------------------------------------
         # Profitability check
         # ------------------------------------------------
@@ -1014,13 +1252,14 @@ class DecisionEngine:
         if expected_peak_price < required_peak_price:
             return None
 
-        next_peak = min(p.start for p in future_peaks)
-
         # ------------------------------------------------
-        # Detect second peak (multi-peak protection)
+        # Detect peak blocks (multi-peak protection)
         # ------------------------------------------------
-        future_peaks_sorted = sorted(future_peaks, key=lambda p: p.start)
-        second_peak = future_peaks_sorted[1].start if len(future_peaks_sorted) >= 2 else None
+        # Zusammenhängende Slots (start == Ende des vorigen) bilden EINEN Peak-Block.
+        # Vorher zählte jeder Stunden-Slot als eigener Peak → Faktor 1.4 griff immer.
+        block_starts = _peak_block_starts(future_peaks)
+        next_peak = block_starts[0]
+        second_peak = block_starts[1] if len(block_starts) >= 2 else None
 
         soc_gap_pct = max(0.0, effective_soc_max - ctx.soc)
         required_kwh = ctx.battery_capacity_kwh * (soc_gap_pct / 100.0)

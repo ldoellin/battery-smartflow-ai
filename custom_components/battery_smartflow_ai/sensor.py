@@ -292,11 +292,25 @@ SENSORS: tuple[ZendureSensorEntityDescription, ...] = (
         icon="mdi:lightning-bolt",
     ),
     ZendureSensorEntityDescription(
+        key="night_traffic_light",
+        translation_key="night_traffic_light",
+        runtime_key="night_traffic_light",
+        device_class=SensorDeviceClass.ENUM,
+        options=["green", "yellow", "red"],
+        icon="mdi:traffic-light",
+    ),
+    ZendureSensorEntityDescription(
         key="total_available_kwh",
         translation_key="total_available_kwh",
         runtime_key="total_available_kwh",
         native_unit_of_measurement="kWh",
         icon="mdi:battery-high",
+    ),
+    ZendureSensorEntityDescription(
+        key="zensdk_smart_mode",
+        translation_key="zensdk_smart_mode",
+        runtime_key="zensdk_smart_mode",
+        icon="mdi:content-save-off-outline",
     ),
 )
 
@@ -422,6 +436,27 @@ class ZendureSmartFlowSensor(CoordinatorEntity, SensorEntity):
 
         if self.entity_description.runtime_key == "device_profile":
             attrs = self._build_device_profile_attributes()
+        elif self.entity_description.runtime_key == "night_charge_status":
+            # Nacht-Rückschau: ändert sich nur bei Entscheidungswechseln bzw. 1×/Nacht
+            data = self.coordinator.data or {}
+            attrs = {
+                "last_night": data.get("night_last"),
+                "night_log": data.get("night_log") or [],
+            }
+        elif self.entity_description.runtime_key == "zensdk_smart_mode":
+            def _sm(d):
+                return {
+                    "host": d.zensdk_host,
+                    "last_ok": d.sm_last_ok.isoformat() if d.sm_last_ok else None,
+                    "corrections": d.sm_fix_count,
+                    "failures_in_a_row": d.sm_fail_count,
+                }
+
+            devs = self.coordinator._devices
+            # Gerät 1 wie bisher auf oberster Ebene; weitere Geräte als device_N
+            attrs = _sm(devs[0])
+            for d in devs[1:]:
+                attrs[f"device_{d.key}"] = {"smart_mode": d.sm_value, **_sm(d)}
 
         self._attr_extra_state_attributes = attrs
         super()._handle_coordinator_update()

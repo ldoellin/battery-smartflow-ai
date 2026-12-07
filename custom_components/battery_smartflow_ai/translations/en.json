@@ -35,7 +35,16 @@
           "grid_mode": "Grid measurement",
           "grid_power_entity": "Grid power (single)",
           "grid_import_entity": "Grid import (split)",
-          "grid_export_entity": "Grid export (split)"
+          "grid_export_entity": "Grid export (split)",
+          "zensdk_host": "zenSDK host (optional)",
+          "soc_entity_2": "Device 2: SoC sensor",
+          "ac_mode_entity_2": "Device 2: AC mode (select)",
+          "input_limit_entity_2": "Device 2: input limit (number)",
+          "output_limit_entity_2": "Device 2: output limit (number)",
+          "battery_ac_power_entity_2": "Device 2: battery power (+ discharge / − charge)",
+          "soc_limit_entity_2": "Device 2: SoC limit sensor (optional)",
+          "zensdk_host_2": "Device 2: zenSDK host (optional)",
+          "grid_fast_entity": "Fast grid sensor (optional)"
         },
         "data_description": {
           "device_profile": "Select the appropriate device profile for your Zendure system. Control parameters are adjusted automatically.",
@@ -74,12 +83,23 @@
         "data": {
           "grid_power_entity": "Grid power (single)",
           "grid_import_entity": "Grid import (split)",
-          "grid_export_entity": "Grid export (split)"
+          "grid_export_entity": "Grid export (split)",
+          "zensdk_host": "zenSDK host (optional)",
+          "soc_entity_2": "Device 2: SoC sensor",
+          "ac_mode_entity_2": "Device 2: AC mode (select)",
+          "input_limit_entity_2": "Device 2: input limit (number)",
+          "output_limit_entity_2": "Device 2: output limit (number)",
+          "battery_ac_power_entity_2": "Device 2: battery power (+ discharge / − charge)",
+          "soc_limit_entity_2": "Device 2: SoC limit sensor (optional)",
+          "zensdk_host_2": "Device 2: zenSDK host (optional)",
+          "grid_fast_entity": "Fast grid sensor (optional)"
         },
         "data_description": {
           "grid_power_entity": "Single sensor: positive = import, negative = export.",
           "grid_import_entity": "Sensor providing current grid import power in watts.",
-          "grid_export_entity": "Sensor providing current grid export power in watts."
+          "grid_export_entity": "Sensor providing current grid export power in watts.",
+          "zensdk_host": "IP address of the Zendure device (local zenSDK API). Enables the guard that keeps smartMode at 1 so the device does not write to flash. Empty = guard off.",
+          "grid_fast_entity": "Fast-reporting sensor at the main meter (positive = import, negative = export). Takes precedence while it is at most 20 s old; otherwise the sensors above apply."
         }
       },
       "reconfigure": {
@@ -113,7 +133,16 @@
           "grid_mode": "Grid measurement",
           "grid_power_entity": "Grid power (single)",
           "grid_import_entity": "Grid import (split)",
-          "grid_export_entity": "Grid export (split)"
+          "grid_export_entity": "Grid export (split)",
+          "zensdk_host": "zenSDK host (optional)",
+          "soc_entity_2": "Device 2: SoC sensor",
+          "ac_mode_entity_2": "Device 2: AC mode (select)",
+          "input_limit_entity_2": "Device 2: input limit (number)",
+          "output_limit_entity_2": "Device 2: output limit (number)",
+          "battery_ac_power_entity_2": "Device 2: battery power (+ discharge / − charge)",
+          "soc_limit_entity_2": "Device 2: SoC limit sensor (optional)",
+          "zensdk_host_2": "Device 2: zenSDK host (optional)",
+          "grid_fast_entity": "Fast grid sensor (optional)"
         },
         "data_description": {
           "device_profile": "Select the appropriate device profile for your Zendure system. The profile contains optimized control parameters.",
@@ -143,7 +172,8 @@
           "grid_mode": "Determines how grid import and export are measured.",
           "grid_power_entity": "Combined grid sensor (positive = import, negative = export).",
           "grid_import_entity": "Grid import sensor in watts (split mode).",
-          "grid_export_entity": "Grid export sensor in watts (split mode)."
+          "grid_export_entity": "Grid export sensor in watts (split mode).",
+          "grid_fast_entity": "Fast-reporting sensor at the main meter (positive = import, negative = export). Takes precedence while it is at most 20 s old; otherwise the sensors above apply."
         }
       },
       "reconfigure_grid": {
@@ -152,17 +182,30 @@
         "data": {
           "grid_power_entity": "Grid power (single)",
           "grid_import_entity": "Grid import (split)",
-          "grid_export_entity": "Grid export (split)"
+          "grid_export_entity": "Grid export (split)",
+          "zensdk_host": "zenSDK host (optional)",
+          "soc_entity_2": "Device 2: SoC sensor",
+          "ac_mode_entity_2": "Device 2: AC mode (select)",
+          "input_limit_entity_2": "Device 2: input limit (number)",
+          "output_limit_entity_2": "Device 2: output limit (number)",
+          "battery_ac_power_entity_2": "Device 2: battery power (+ discharge / − charge)",
+          "soc_limit_entity_2": "Device 2: SoC limit sensor (optional)",
+          "zensdk_host_2": "Device 2: zenSDK host (optional)",
+          "grid_fast_entity": "Fast grid sensor (optional)"
         },
         "data_description": {
           "grid_power_entity": "Single sensor: positive = import, negative = export.",
           "grid_import_entity": "Sensor providing current grid import power in watts.",
-          "grid_export_entity": "Sensor providing current grid export power in watts."
+          "grid_export_entity": "Sensor providing current grid export power in watts.",
+          "zensdk_host": "IP address of the Zendure device (local zenSDK API). Enables the guard that keeps smartMode at 1 so the device does not write to flash. Empty = guard off.",
+          "grid_fast_entity": "Fast-reporting sensor at the main meter (positive = import, negative = export). Takes precedence while it is at most 20 s old; otherwise the sensors above apply."
         }
       }
+    },
+    "error": {
+      "device_2_incomplete": "Device 2 is incomplete: SoC, AC mode, input and output limit and AC power must all be set (or all left empty)."
     }
   },
-
   "entity": {
     "select": {
       "ai_mode": {
@@ -192,37 +235,80 @@
         }
       }
     },
-
     "number": {
-      "battery_packs": { "name": "Number of battery packs" },
-      "soc_min": { "name": "SoC minimum" },
-      "soc_max": { "name": "SoC maximum" },
-      "max_charge": { "name": "Max. charge power" },
-      "max_discharge": { "name": "Max. discharge power" },
-      "emergency_charge": { "name": "Emergency charge power" },
-      "emergency_soc": { "name": "Emergency charge from SoC" },
-      "very_expensive_threshold": { "name": "Very expensive threshold" },
-      "profit_margin_pct": { "name": "Profit margin (%)" },
-      "peak_factor": { "name": "Peak factor" },
-      "valley_factor": { "name": "Valley factor" },
-      "very_cheap_price": { "name": "Very cheap price threshold (€/kWh)" },
-      "daytime_consumption_w": { "name": "Daytime consumption (W)" },
-      "nighttime_consumption_w": { "name": "Nighttime consumption (W)" },
-      "evening_consumption_w": { "name": "Evening consumption (W)" },
-      "pv_optimism_factor": { "name": "PV optimism factor" }
+      "battery_packs": {
+        "name": "Number of battery packs"
+      },
+      "soc_min": {
+        "name": "SoC minimum"
+      },
+      "soc_max": {
+        "name": "SoC maximum"
+      },
+      "max_charge": {
+        "name": "Max. charge power"
+      },
+      "max_discharge": {
+        "name": "Max. discharge power"
+      },
+      "emergency_charge": {
+        "name": "Emergency charge power"
+      },
+      "emergency_soc": {
+        "name": "Emergency charge from SoC"
+      },
+      "very_expensive_threshold": {
+        "name": "Very expensive threshold"
+      },
+      "profit_margin_pct": {
+        "name": "Profit margin (%)"
+      },
+      "peak_factor": {
+        "name": "Peak factor"
+      },
+      "valley_factor": {
+        "name": "Valley factor"
+      },
+      "very_cheap_price": {
+        "name": "Very cheap price threshold (€/kWh)"
+      },
+      "daytime_consumption_w": {
+        "name": "Daytime consumption (W)"
+      },
+      "nighttime_consumption_w": {
+        "name": "Nighttime consumption (W)"
+      },
+      "evening_consumption_w": {
+        "name": "Evening consumption (W)"
+      },
+      "pv_optimism_factor": {
+        "name": "PV optimism factor"
+      }
     },
-
     "switch": {
-      "pv_forecast_enabled": { "name": "PV night charging" },
-      "wallbox_block_enabled": { "name": "Block discharge during fast charging" }
+      "pv_forecast_enabled": {
+        "name": "PV night charging"
+      },
+      "wallbox_block_enabled": {
+        "name": "Block discharge during fast charging"
+      }
     },
-
     "sensor": {
-      "device_profile": { "name": "Active device profile" },
-      "adaptive_peak_active": { "name": "Adaptive peak detected" },
-      "price_daily_average": { "name": "Daily average price" },
-      "current_peak_threshold": { "name": "Current peak threshold" },
-      "current_valley_threshold": { "name": "Current valley threshold" },
+      "device_profile": {
+        "name": "Active device profile"
+      },
+      "adaptive_peak_active": {
+        "name": "Adaptive peak detected"
+      },
+      "price_daily_average": {
+        "name": "Daily average price"
+      },
+      "current_peak_threshold": {
+        "name": "Current peak threshold"
+      },
+      "current_valley_threshold": {
+        "name": "Current valley threshold"
+      },
       "engine_health": {
         "name": "Engine status",
         "state": {
@@ -316,16 +402,27 @@
           "summer_cover_deficit": "Summer: discharging (covering house load)",
           "valley_boost_charge": "Charging (cheap night power)",
           "night_charge_go_window": "Night charge: cheap window active",
+          "night_charge_calibration": "Night charge: SoC calibration (charge to 100 %)",
           "night_charge_pause": "Night charge: discharge paused",
           "night_charge_byd_discharging": "Night charge: BYD discharging (charging blocked)",
           "bridge_reserve_block": "Discharge paused (bridge reserve protection)"
         }
       },
-      "next_action_time": { "name": "Next action start time" },
-      "house_load": { "name": "House load" },
-      "price_now": { "name": "Current electricity price" },
-      "avg_charge_price": { "name": "Average battery charge price" },
-      "profit_eur": { "name": "Savings / profit (total)" },
+      "next_action_time": {
+        "name": "Next action start time"
+      },
+      "house_load": {
+        "name": "House load"
+      },
+      "price_now": {
+        "name": "Current electricity price"
+      },
+      "avg_charge_price": {
+        "name": "Average battery charge price"
+      },
+      "profit_eur": {
+        "name": "Savings / profit (total)"
+      },
       "night_charge_status": {
         "name": "Night charge status",
         "state": {
@@ -336,12 +433,35 @@
           "inactive": "Inactive"
         }
       },
-      "night_charge_pv_kwh": { "name": "Night charge PV forecast" },
-      "night_charge_byd_target_soc": { "name": "Night charge BYD target SoC" },
-      "night_charge_byd_kwh": { "name": "Night charge BYD energy" },
-      "night_charge_zendure_target_soc": { "name": "Night charge Zendure target SoC" },
-      "night_charge_zendure_kwh": { "name": "Night charge Zendure energy" },
-      "total_available_kwh": { "name": "Total available energy" },
+      "night_charge_pv_kwh": {
+        "name": "Night charge PV forecast"
+      },
+      "night_charge_byd_target_soc": {
+        "name": "Night charge BYD target SoC"
+      },
+      "night_charge_byd_kwh": {
+        "name": "Night charge BYD energy"
+      },
+      "night_charge_zendure_target_soc": {
+        "name": "Night charge Zendure target SoC"
+      },
+      "night_charge_zendure_kwh": {
+        "name": "Night charge Zendure energy"
+      },
+      "night_traffic_light": {
+        "name": "Night charge traffic light",
+        "state": {
+          "green": "Green – charged",
+          "yellow": "Yellow – paused only",
+          "red": "Red – not charged"
+        }
+      },
+      "total_available_kwh": {
+        "name": "Total available energy"
+      },
+      "zensdk_smart_mode": {
+        "name": "zenSDK smartMode"
+      },
       "next_action_state": {
         "name": "Next action",
         "state": {
@@ -355,11 +475,21 @@
           "emergency_charge": "Emergency charge"
         }
       },
-      "profit_today_eur": { "name": "Today's savings" },
-      "night_break_even_price": { "name": "Night charge break-even price" },
-      "night_assessment_projected_at_5": { "name": "Night assessment: PV at 5am" },
-      "night_assessment_battery_at_18": { "name": "Night assessment: battery at 18:00" },
-      "night_assessment_charge_needed_kwh": { "name": "Night assessment: charge needed" }
+      "profit_today_eur": {
+        "name": "Today's savings"
+      },
+      "night_break_even_price": {
+        "name": "Night charge break-even price"
+      },
+      "night_assessment_projected_at_5": {
+        "name": "Night assessment: PV at 5am"
+      },
+      "night_assessment_battery_at_18": {
+        "name": "Night assessment: battery at 18:00"
+      },
+      "night_assessment_charge_needed_kwh": {
+        "name": "Night assessment: charge needed"
+      }
     }
   }
 }

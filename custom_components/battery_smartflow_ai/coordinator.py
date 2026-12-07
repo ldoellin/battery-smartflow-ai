@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 import statistics
@@ -7,8 +8,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, time as dtime
 from typing import Any
 
+import aiohttp
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -28,6 +34,16 @@ from .const import (
     CONF_GRID_POWER_ENTITY,
     CONF_GRID_IMPORT_ENTITY,
     CONF_GRID_EXPORT_ENTITY,
+    CONF_GRID_FAST_ENTITY,
+    CONF_ZENSDK_HOST,
+    CONF_SOC_ENTITY_2,
+    CONF_AC_MODE_ENTITY_2,
+    CONF_INPUT_LIMIT_ENTITY_2,
+    CONF_OUTPUT_LIMIT_ENTITY_2,
+    CONF_BATTERY_AC_POWER_ENTITY_2,
+    CONF_SOC_LIMIT_ENTITY_2,
+    CONF_ZENSDK_HOST_2,
+    DEVICE_2_REQUIRED,
     CONF_SOC_LIMIT_ENTITY,
     CONF_PACK_CAPACITY_KWH,
     CONF_BATTERY_AC_POWER_ENTITY,
@@ -123,12 +139,29 @@ from .const import (
 )
 
 from .device_profiles import DEVICE_PROFILES, merge_profile_with_overrides
-from .decision_engine import DecisionEngine, DecisionContext, DecisionResult, PricePoint, NightWindowController
+from .decision_engine import (
+    DecisionEngine, DecisionContext, DecisionResult, PricePoint, NightWindowController,
+    EMERGENCY_RELEASE_MARGIN, BYD_SOFT_MAX_W, BYD_SOFT_MIN_W, byd_charge_block,
+    regulated_discharge_running,
+)
+from .device_split import DeviceView, can_charge, can_discharge, split_power
 from .byd_manager import BydNightChargeManager
 from .utils import _to_float
 
 _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
+
+# NightWindowController-Reasons, die eine Zendure-Entladepause im GO-Fenster
+# bedeuten (siehe decision_engine.py). Für die Nachtladung-Ampel: "gelb", wenn
+# keine Ladung stattfand, aber mindestens einer dieser Gründe griff.
+_NIGHT_PAUSE_REASONS = frozenset({
+    "night_charge_byd_discharging",
+    "night_charge_no_capacity",
+    "night_bridge_discharge_protection",
+    "night_charge_pause",
+    "night_guard_byd_charging",
+    "night_guard_wallbox",
+})
 
 
 def _iso_or_none(val) -> str | None:
@@ -203,6 +236,7 @@ class SelectedEntities:
     grid_power: str | None
     grid_import: str | None
     grid_export: str | None
+    grid_fast: str | None                  # schneller Netzsensor (+Bezug / −Einspeisung), optional
 
     # PV-Forecast-basierte Nachtladung (v3.2)
     pv_forecast: str | None
@@ -210,6 +244,50 @@ class SelectedEntities:
     additional_battery_soc: str | None
     additional_battery_mode: str | None    # input_select für BYD-Steuerung (optional)
     additional_battery_power: str | None   # input_number für BYD-Leistung (optional)
+
+
+@dataclass
+class _ZendureDevice:
+    """Ein Zendure-Gerät (Phase 6). Gerät 1 nutzt die alten Persist-Schlüssel."""
+    key: str
+    prefix: str
+    soc: str
+    ac_mode: str
+    input_limit: str
+    output_limit: str
+    battery_ac_power: str
+    soc_limit: str | None
+    zensdk_host: str | None
+    # Entities am selben Gerät (Geräteregister von zendure_ha), einmal gesucht
+    lookup_done: bool = False
+    connection_entity_id: str | None = None
+    calibration_entity_id: str | None = None
+    pack_num_entity_id: str | None = None
+    health: str = "unknown"            # ok|offline|unknown
+    # Wächter smartMode
+    sn: str | None = None
+    sm_task: asyncio.Task | None = None
+    sm_last_check: datetime | None = None
+    sm_value: int | None = None
+    sm_last_ok: datetime | None = None
+    sm_fix_count: int = 0
+    sm_fail_count: int = 0
+    sm_confirm_pending: bool = False
+    sm_gave_up: bool = False
+    last_output_value: int | None = None
+    # Werte des laufenden Zyklus
+    soc_val: float | None = None
+    soc_limit_val: int | None = None
+    capacity_kwh: float = 0.0
+    discharge_blocked: bool = False
+    set_in_w: int = 0
+    set_out_w: int = 0
+
+    def pkey(self, name: str) -> str:
+        return f"{self.prefix}{name}"
+
+    def flag(self, name: str) -> str:
+        return name if self.key == "1" else f"{name}_{self.key}"
 
 
 @dataclass
@@ -269,6 +347,41 @@ class _CycleState:
     grid_protect_active: bool = False
     cover_cap_w: float = 0.0
     cover_breakeven: float | None = None
+    calibration_due: bool = False
+    calibration_soc: float | None = None
+    calibration_capacity_kwh: float | None = None
+    calibration_device: str | None = None
+    min_device_soc: float | None = None
+
+
+# Kalibrierung so viele Tage vor Fälligkeit nachts vorziehen (mehrere Nächte Puffer,
+# falls der Akku in einer Nacht nicht bis 100 % kommt)
+CALIBRATION_LEAD_DAYS = 5
+
+# Totzone der Netzwerte (W): Bezug darunter gilt als 0, Einspeisung darunter gilt als 0
+GRID_EPSILON_IMPORT_W = 120.0
+GRID_EPSILON_EXPORT_W = 40.0
+
+# Netzzähler gilt als ausgefallen, wenn keiner der Zähler-Sensoren in dieser Zeit
+# gemeldet hat. Die SMA-Sensoren melden im Ruhezustand nur alle 60 s → 2,5 Takte.
+GRID_MAX_AGE_S = 150.0
+# Schneller Netzsensor (optional): strengere Altersgrenze, Rückkehr erst nach N frischen Takten
+GRID_FAST_MAX_AGE_S = 20.0
+GRID_FAST_RECOVER_TICKS = 3
+# Wächter smartMode (zenSDK, Phase 4 schlank): Abfrage-Abstand, HTTP-Timeout,
+# Warnung erst nach N Fehlschlägen in Folge
+ZENSDK_GUARD_INTERVAL_S = 60.0
+ZENSDK_TIMEOUT_S = 5.0
+ZENSDK_FAIL_WARN = 3
+_ZENSDK_ERRORS = (
+    aiohttp.ClientError, TimeoutError, AttributeError, KeyError, TypeError, ValueError,
+)
+# BYD_SOFT_*: siehe decision_engine.byd_charge_block
+# Langsamer Zähler: Output höchstens so lange halten, bis ein neuer Messwert kommt
+RAMP_HOLD_MAX_S = 60.0
+# Absenkschutz Nachtladeziel: Ziel gilt als erreicht, wenn weniger als dieser Rest offen
+# ist (entspricht der BYD-Stoppschwelle); ein neuer Plan wird ab diesem Bedarf gemerkt
+NIGHT_FLOOR_TOLERANCE_KWH = 0.5
 
 
 class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -311,6 +424,7 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             grid_power=entry.data.get(CONF_GRID_POWER_ENTITY),
             grid_import=entry.data.get(CONF_GRID_IMPORT_ENTITY),
             grid_export=entry.data.get(CONF_GRID_EXPORT_ENTITY),
+            grid_fast=entry.data.get(CONF_GRID_FAST_ENTITY) or None,
             # PV-Forecast (v3.2)
             pv_forecast=entry.data.get(CONF_PV_FORECAST_ENTITY),
             pv_daily_yield=entry.data.get(CONF_PV_DAILY_YIELD_ENTITY),
@@ -323,6 +437,7 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         _byd_charge_mode: str = entry.data.get(CONF_ADDITIONAL_BATTERY_CHARGE_MODE, "Laden")
         _byd_stop_mode: str = entry.data.get(CONF_ADDITIONAL_BATTERY_STOP_MODE, "Automatik")
         _byd_pause_mode: str = entry.data.get(CONF_ADDITIONAL_BATTERY_PAUSE_MODE, "Pause")
+        self._byd_stop_mode = _byd_stop_mode
 
         self.runtime_mode: dict[str, Any] = {
             "ai_mode": AI_MODE_AUTOMATIC,
@@ -342,6 +457,51 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # bis der betroffene Pfad wieder fehlerfrei läuft (verhindert Log-Flut
         # bei persistenten Fehlern im 10-s-Zyklus)
         self._err_flags: set[str] = set()
+
+        # Härtung: Zähler-Gültigkeit, Geräte-Gesundheit (ok|offline|unknown|partial), Stop-Merker
+        self._grid_valid = True
+        self._device_health = "unknown"
+        self._stopping = False
+
+        # Geräte (Phase 6): Gerät 1 aus den bisherigen Feldern, Gerät 2 optional.
+        # Wächter smartMode (zenSDK) je Gerät nur aktiv, wenn ein Host eingetragen ist.
+        def _host(key: str) -> str | None:
+            return (entry.data.get(key) or "").strip() or None
+
+        self._devices: list[_ZendureDevice] = [
+            _ZendureDevice(
+                key="1", prefix="",
+                soc=self.entities.soc, ac_mode=self.entities.ac_mode,
+                input_limit=self.entities.input_limit, output_limit=self.entities.output_limit,
+                battery_ac_power=self.entities.battery_ac_power,
+                soc_limit=self.entities.soc_limit, zensdk_host=_host(CONF_ZENSDK_HOST),
+            )
+        ]
+        if all(entry.data.get(k) for k in DEVICE_2_REQUIRED):
+            self._devices.append(
+                _ZendureDevice(
+                    key="2", prefix="dev2_",
+                    soc=str(entry.data[CONF_SOC_ENTITY_2]),
+                    ac_mode=str(entry.data[CONF_AC_MODE_ENTITY_2]),
+                    input_limit=str(entry.data[CONF_INPUT_LIMIT_ENTITY_2]),
+                    output_limit=str(entry.data[CONF_OUTPUT_LIMIT_ENTITY_2]),
+                    battery_ac_power=str(entry.data[CONF_BATTERY_AC_POWER_ENTITY_2]),
+                    soc_limit=entry.data.get(CONF_SOC_LIMIT_ENTITY_2) or None,
+                    zensdk_host=_host(CONF_ZENSDK_HOST_2),
+                )
+            )
+        # Einzelgerät des Aufteilers bei kleiner Leistung (Hysterese, nur im Speicher)
+        self._split_single: str | None = None
+
+        # Regelung 4.4.14: Zählerquelle (fast|base|none, None = noch nicht bestimmt),
+        # BYD-Ladung (Sperre/Regelanteil), Zeitpunkt des letzten Output-Befehls
+        self._grid_source: str | None = None
+        self._fast_ok_ticks = 0
+        self._hys_byd_charge_hard = _HysteresisState(delay_on_s=0, delay_off_s=300, threshold=BYD_SOFT_MAX_W)
+        self._byd_charge_ticks = 0
+        self._byd_discharge_block = False
+        self._byd_charge_soft_w = 0.0
+        self._last_output_change: datetime | None = None
 
         self._store = Store(hass, STORE_VERSION, f"{DOMAIN}.{entry.entry_id}")
         self._persist: dict[str, Any] = {
@@ -378,6 +538,8 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # BYD-Nachtlade-Zustand (BUG-010)
             "byd_night_active": False,
             "byd_discharge_paused": False,
+            # Ampel-Zusammenfassung letzte Nacht (kombiniert Zendure+BYD)
+            "night_summary": {"charged": False, "paused": False},
             "last_set_byd_power_w": None,
             "last_set_byd_power_ts": None,
             # PV-Tagesertrag Fallback History (v3.4)
@@ -420,9 +582,8 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._byd.night_active = bool(data.get("byd_night_active", False))
             self._byd.discharge_paused = bool(data.get("byd_discharge_paused", False))
         # Nach Neustart immer alle Setpoints neu senden – Zendure hat sich zurückgesetzt
-        self._persist["last_set_mode"] = None
-        self._persist["last_set_input_w"] = None
-        self._persist["last_set_output_w"] = None
+        for dev in self._devices:
+            self._clear_setpoint_markers(dev)
         # SOC-Delta der Downtime nicht als Transaktion werten
         self._persist["prev_soc"] = None
 
@@ -458,9 +619,35 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Feature (pv_forecast_enabled) im Zyklus aufgerufen wird.
         """
         await self._byd.async_reset()
+        # Sicherheitsstopp gilt auch für das gemerkte Nachtziel
+        self._persist.pop("night_target_floor", None)
         await self._save()
 
+    async def async_safe_stop(self, _event: Any = None) -> None:
+        """Geordneter Stop (HA-Stop, Entladen/Reload des Eintrags): Entladung auf 0.
+
+        Ohne laufende Regelung würde das Gerät den letzten Sollwert weiterfahren.
+        Hilft nicht bei Pi- oder WLAN-Ausfall.
+        """
+        self._stopping = True
+        for dev in self._devices:
+            if dev.sm_task is not None and not dev.sm_task.done():
+                dev.sm_task.cancel()
+            # Merker löschen: die 0 muss auch dann rausgehen, wenn ein noch laufender
+            # Schreibbefehl des Zyklus den Merker erst danach aktualisiert.
+            self._persist[dev.pkey("last_set_output_w")] = None
+            self._persist[dev.pkey("last_set_input_w")] = None
+        # Je Gerät eigene Frist: ein hängendes Gerät darf das andere nicht blockieren
+        for dev in self._devices:
+            try:
+                async with asyncio.timeout(5):
+                    await self._set_output_limit(dev, 0)
+                    await self._set_input_limit(dev, 0)
+            except TimeoutError:
+                _LOGGER.warning("Stop: Limits 0 für Gerät %s nicht innerhalb von 5 s bestätigt", dev.key)
+
     async def async_shutdown(self) -> None:
+        await self.async_safe_stop()
         await super().async_shutdown()
         await self._save()
 
@@ -516,55 +703,87 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._err_flags.add(key)
             _LOGGER.exception(msg)
 
-    async def _set_ac_mode(self, mode: str) -> None:
-        current = self._state(self.entities.ac_mode)
-        if current == mode:
-            self._persist["last_set_mode"] = mode
+    async def _set_ac_mode(self, dev: _ZendureDevice, mode: str) -> None:
+        current = self._state(dev.ac_mode)
+        # Gelöschter Merker (Neustart, Gerät war offline) erzwingt das Neusenden,
+        # auch wenn die Entity den Modus schon anzeigt.
+        if current == mode and self._persist.get(dev.pkey("last_set_mode")) is not None:
+            self._persist[dev.pkey("last_set_mode")] = mode
             return
 
         try:
             await self.hass.services.async_call(
                 "select",
                 "select_option",
-                {"entity_id": self.entities.ac_mode, "option": mode},
+                {"entity_id": dev.ac_mode, "option": mode},
                 blocking=True,
             )
-            self._persist["last_set_mode"] = mode
-            self._err_flags.discard("set_ac_mode")
+            self._persist[dev.pkey("last_set_mode")] = mode
+            self._err_flags.discard(dev.flag("set_ac_mode"))
         except Exception as err:  # noqa: BLE001
-            self._warn_once("set_ac_mode", "AC-Modus %s konnte nicht gesetzt werden: %s", mode, err)
+            self._warn_once(
+                dev.flag("set_ac_mode"), "Gerät %s: AC-Modus %s konnte nicht gesetzt werden: %s",
+                dev.key, mode, err,
+            )
 
-    async def _set_input_limit(self, watts: float) -> None:
-        val = int(round(float(watts), 0))
-        if self._persist.get("last_set_input_w") == val:
+    def _limit_reported_matches(self, entity_id: str | None, val: int) -> bool:
+        """True, wenn das Gerät den Wert meldet oder kein Zahlenwert vorliegt.
+
+        Das Gerät kann eine Grenze selbst zurücksetzen (z. B. auf 0). Der Merker
+        allein würde den Sollwert dann nie neu senden.
+        """
+        reported = _to_float(self._state(entity_id))
+        return reported is None or int(round(reported, 0)) == val
+
+    async def _set_input_limit(self, dev: _ZendureDevice, watts: float) -> None:
+        val = 0 if self._stopping else int(round(float(watts), 0))
+        if self._persist.get(dev.pkey("last_set_input_w")) == val and self._limit_reported_matches(
+            dev.input_limit, val
+        ):
             return
         try:
             await self.hass.services.async_call(
                 "number",
                 "set_value",
-                {"entity_id": self.entities.input_limit, "value": val},
+                {"entity_id": dev.input_limit, "value": val},
                 blocking=True,
             )
-            self._persist["last_set_input_w"] = val
-            self._err_flags.discard("set_input")
+            self._persist[dev.pkey("last_set_input_w")] = val
+            self._err_flags.discard(dev.flag("set_input"))
         except Exception as err:  # noqa: BLE001
-            self._warn_once("set_input", "Input-Limit %d W konnte nicht gesetzt werden: %s", val, err)
+            self._warn_once(
+                dev.flag("set_input"), "Gerät %s: Input-Limit %d W konnte nicht gesetzt werden: %s",
+                dev.key, val, err,
+            )
 
-    async def _set_output_limit(self, watts: float) -> None:
-        val = int(round(float(watts), 0))
-        if self._persist.get("last_set_output_w") == val:
+    async def _set_output_limit(self, dev: _ZendureDevice, watts: float) -> None:
+        # Nach dem Stop-Signal darf ein noch laufender Zyklus die 0 nicht überschreiben
+        val = 0 if self._stopping else int(round(float(watts), 0))
+        if self._persist.get(dev.pkey("last_set_output_w")) == val and self._limit_reported_matches(
+            dev.output_limit, val
+        ):
             return
+        # Zeitpunkt des Sendens, nicht der Bestätigung: der Zähler kann die Reaktion
+        # des Geräts schon melden, bevor der blockierende Call zurückkehrt. Ein
+        # Neusenden desselben Werts (nach Offline) ändert nichts am Zähler und zählt nicht.
+        # Gilt für jedes Gerät: der Zähler sieht die Summe.
+        if val != dev.last_output_value:
+            self._last_output_change = dt_util.utcnow()
+            dev.last_output_value = val
         try:
             await self.hass.services.async_call(
                 "number",
                 "set_value",
-                {"entity_id": self.entities.output_limit, "value": val},
+                {"entity_id": dev.output_limit, "value": val},
                 blocking=True,
             )
-            self._persist["last_set_output_w"] = val
-            self._err_flags.discard("set_output")
+            self._persist[dev.pkey("last_set_output_w")] = val
+            self._err_flags.discard(dev.flag("set_output"))
         except Exception as err:  # noqa: BLE001
-            self._warn_once("set_output", "Output-Limit %d W konnte nicht gesetzt werden: %s", val, err)
+            self._warn_once(
+                dev.flag("set_output"), "Gerät %s: Output-Limit %d W konnte nicht gesetzt werden: %s",
+                dev.key, val, err,
+            )
 
     def _get_setting(self, key: str, default: float) -> float:
         try:
@@ -578,7 +797,37 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Returns (import_w, export_w).
         import_w > 0 means importing from grid
         export_w > 0 means exporting to grid
+
+        Ist ein schneller Netzsensor konfiguriert, hat er Vorrang, solange er
+        frisch ist; sonst gelten die Basis-Sensoren (Rückfall). Einmal pro Takt aufrufen.
         """
+        fast = self.entities.grid_fast
+        if not fast or self.entities.grid_mode == GRID_MODE_NONE:
+            return self._get_grid_base()
+
+        gp = _to_float(self._state(fast), None)
+        fast_ok = gp is not None and self._is_fresh(fast, max_age_s=GRID_FAST_MAX_AGE_S)
+        self._fast_ok_ticks = self._fast_ok_ticks + 1 if fast_ok else 0
+        # Nach einem Rückfall erst zurück, wenn der Sensor mehrere Takte stabil war
+        if fast_ok and (
+            self._grid_source in (None, "fast") or self._fast_ok_ticks >= GRID_FAST_RECOVER_TICKS
+        ):
+            self._set_grid_source("fast")
+            gp = float(gp)
+            return (gp, 0.0) if gp >= 0 else (0.0, abs(gp))
+
+        result = self._get_grid_base()
+        self._set_grid_source("base" if result[0] is not None else "none")
+        return result
+
+    def _set_grid_source(self, source: str) -> None:
+        if source != self._grid_source:
+            if self._grid_source is not None:
+                _LOGGER.warning("Netzzähler-Quelle wechselt: %s → %s", self._grid_source, source)
+            self._grid_source = source
+
+    def _get_grid_base(self) -> tuple[float | None, float | None]:
+        """Basis-Zähler (Single oder Split) mit Altersgrenze GRID_MAX_AGE_S."""
         mode = self.entities.grid_mode
 
         if mode == GRID_MODE_NONE:
@@ -586,7 +835,7 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         if mode == GRID_MODE_SINGLE and self.entities.grid_power:
             gp = _to_float(self._state(self.entities.grid_power), None)
-            if gp is None:
+            if gp is None or not self._is_fresh(self.entities.grid_power):
                 return None, None
             gp = float(gp)
             if gp >= 0:
@@ -598,9 +847,284 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ge = _to_float(self._state(self.entities.grid_export), None)
             if gi is None or ge is None:
                 return None, None
+            # Beide Sensoren hängen am selben Zähler; steht einer lange auf
+            # demselben Wert (z. B. Export 0), reicht die Meldung des anderen.
+            if not self._is_fresh(self.entities.grid_import, self.entities.grid_export):
+                return None, None
             return float(gi), float(ge)
 
         return None, None
+
+    def _is_fresh(self, *entity_ids: str, max_age_s: float = GRID_MAX_AGE_S) -> bool:
+        """True, wenn mindestens eine der Entities innerhalb von max_age_s gemeldet hat."""
+        now = dt_util.utcnow()
+        for entity_id in entity_ids:
+            st = self.hass.states.get(entity_id)
+            if st is None:
+                continue
+            ts = getattr(st, "last_reported", None) or st.last_updated
+            if (now - ts).total_seconds() <= max_age_s:
+                return True
+        return False
+
+    def _night_target_floor(self, now: datetime) -> float | None:
+        """Höchstes Nachtladeziel dieser Nacht, solange noch nicht erreicht (sonst None)."""
+        f = self._persist.get("night_target_floor")
+        if (
+            not isinstance(f, dict)
+            or not (0 <= now.hour < 5)
+            or f.get("date") != now.date().isoformat()
+            or f.get("reached")
+            or float(f.get("kwh", 0.0) or 0.0) <= 0.0
+        ):
+            return None
+        return float(f["kwh"])
+
+    def _update_night_target_floor(self, now: datetime) -> None:
+        """Absenkschutz für das Nachtladeziel: merkt sich das höchste geplante Ziel
+        (gespeicherte Energie) und gibt es frei, sobald es erreicht ist. Persistiert,
+        damit ein Neustart in der Nacht das Ziel nicht verliert."""
+        if not (0 <= now.hour < 5):
+            self._persist.pop("night_target_floor", None)
+            return
+        a = self._night_controller.last_assessment
+        if a is None:  # manuelles Laden/Entladen im Fenster: Ziel unverändert lassen
+            return
+        day = now.date().isoformat()
+        f = self._persist.get("night_target_floor")
+        if not isinstance(f, dict) or f.get("date") != day:
+            f = {"date": day, "kwh": 0.0, "reached": True}
+        usable = a.target_total_kwh - a.charge_needed_kwh
+        if f.get("reached"):
+            # Kein aktives Ziel: nur einen echten Ladeplan merken (auch einen neuen nach
+            # dem Erreichen). Ohne Bedarf bleibt nächtliches Entladen möglich.
+            if a.charge_needed_kwh >= NIGHT_FLOOR_TOLERANCE_KWH:
+                f = {"date": day, "kwh": round(a.target_total_kwh, 3), "reached": False}
+        elif float(f["kwh"]) - usable < NIGHT_FLOOR_TOLERANCE_KWH:
+            # Toleranz wie beim BYD-Stopp (byd_charge < 0.5 kWh), sonst bliebe ein Rest
+            # offen und das Ziel gälte bis 05:00 als nicht erreicht
+            f["reached"] = True
+        else:
+            f["kwh"] = round(max(float(f["kwh"]), a.target_total_kwh), 3)
+        self._persist["night_target_floor"] = f
+
+    def _update_byd_charge_block(self, byd_charge_raw: float, now: datetime) -> None:
+        """Sperre/Regelanteil der BYD-Ladung, siehe decision_engine.byd_charge_block.
+        Entladung läuft = vorige Entscheidung war Eigenverbrauchs-Entladung mit Output > 0.
+        BYD auf Automatik = Modus-Entity steht auf dem Stopp-/Automatik-Modus (ohne
+        Modus-Entity gilt die alte Regel)."""
+        recently_large = self._hys_byd_charge_hard.update(byd_charge_raw, now)
+        small = byd_charge_raw > BYD_SOFT_MIN_W
+        self._byd_charge_ticks = self._byd_charge_ticks + 1 if small else 0
+        discharging = regulated_discharge_running(
+            self._persist.get("prev_reason"), float(self._persist.get("prev_discharge_w", 0.0) or 0.0)
+        )
+        mode_entity = self.entities.additional_battery_mode
+        byd_auto = bool(mode_entity) and self._state(mode_entity) == self._byd_stop_mode
+        self._byd_discharge_block, self._byd_charge_soft_w = byd_charge_block(
+            byd_charge_raw, self._byd_charge_ticks, recently_large, discharging, byd_auto,
+        )
+
+    def _hold_ramp_on_slow_meter(self, decision: DecisionResult) -> DecisionResult:
+        """Auf dem langsamen Zähler den Output nur erhöhen, wenn seit dem letzten
+        Stellbefehl ein neuer Messwert gemeldet wurde. Sonst legt der Regler jeden
+        Takt auf demselben alten Wert nach und schwingt über. Senken bleibt frei."""
+        if (
+            self._grid_source == "fast"
+            or self._last_output_change is None
+            or self.entities.grid_mode == GRID_MODE_NONE
+            or decision.ac_mode != "output"
+        ):
+            return decision
+        prev = float(self._persist.get("prev_discharge_w", 0.0) or 0.0)
+        if prev <= 0.0 or float(decision.discharge_w or 0.0) <= prev:
+            return decision
+        if (dt_util.utcnow() - self._last_output_change).total_seconds() >= RAMP_HOLD_MAX_S:
+            return decision
+        # Maßgeblich ist der Sensor, der den Bezug liefert. Der Export-Sensor meldet
+        # unabhängig davon turnusmäßig und sagt nichts über den Bezug aus.
+        meter = (
+            self.entities.grid_import
+            if self.entities.grid_mode == GRID_MODE_SPLIT
+            else self.entities.grid_power
+        )
+        st = self.hass.states.get(meter) if meter else None
+        if st is None:
+            return decision
+        ts = getattr(st, "last_reported", None) or st.last_updated
+        if ts > self._last_output_change:
+            return decision
+        return dataclasses.replace(decision, discharge_w=prev)
+
+    def _lookup_device_entities(self, dev: _ZendureDevice) -> None:
+        """Sucht connection_status, next_calibration und pack_num am Gerät des SoC-Sensors."""
+        if dev.lookup_done:
+            return
+        reg = er.async_get(self.hass)
+        soc_entry = reg.async_get(dev.soc)
+        if soc_entry is None or soc_entry.device_id is None:
+            return
+        for e in er.async_entries_for_device(reg, soc_entry.device_id):
+            if e.entity_id.endswith("_connection_status"):
+                dev.connection_entity_id = e.entity_id
+            elif e.entity_id.endswith("_next_calibration"):
+                dev.calibration_entity_id = e.entity_id
+            elif e.entity_id.endswith("_pack_num"):
+                dev.pack_num_entity_id = e.entity_id
+        # Erst fertig, wenn alle drei gefunden sind; zendure_ha legt Entities ggf. später an
+        dev.lookup_done = None not in (
+            dev.connection_entity_id, dev.calibration_entity_id, dev.pack_num_entity_id
+        )
+
+    def _update_device_health(self) -> None:
+        """Wertet sensor.*_connection_status (zendure_ha) je Gerät aus.
+
+        zendure_ha setzt Entities nie auf "unavailable"; der Status 0 ist das
+        einzige Offline-Signal. Kommt ein Gerät zurück, werden seine Sollwerte
+        neu gesendet, weil unklar ist, was während des Ausfalls ankam.
+        """
+        for dev in self._devices:
+            self._lookup_device_entities(dev)
+            raw = _to_float(self._state(dev.connection_entity_id), None)
+            health = "unknown" if raw is None else "offline" if raw == 0 else "ok"
+            if health == "offline":
+                self._warn_once(dev.flag("device_offline"), "Zendure-Gerät %s offline (connection_status 0)", dev.key)
+            elif dev.health == "offline":
+                _LOGGER.warning("Zendure-Gerät %s wieder erreichbar — Sollwerte werden neu gesendet", dev.key)
+                self._err_flags.discard(dev.flag("device_offline"))
+                self._clear_setpoint_markers(dev)
+            dev.health = health
+        healths = {d.health for d in self._devices}
+        self._device_health = healths.pop() if len(healths) == 1 else (
+            "partial" if "offline" in healths else "ok" if healths == {"ok", "unknown"} else "unknown"
+        )
+
+    def _clear_setpoint_markers(self, dev: _ZendureDevice) -> None:
+        self._persist[dev.pkey("last_set_mode")] = None
+        self._persist[dev.pkey("last_set_input_w")] = None
+        self._persist[dev.pkey("last_set_output_w")] = None
+
+    # -------------------------------------------------
+    # Wächter smartMode (zenSDK, Phase 4 schlank)
+    # -------------------------------------------------
+    # Die Sollwerte laufen weiter über die zendure_ha-Entities. Der Wächter hält nur
+    # smartMode auf 1 (Gerät schreibt dann nicht ins Flash). Nach einem Neustart des
+    # Geräts gilt wieder der Flash-Wert (0); dann wird 1 gesetzt und alle Sollwerte
+    # werden neu gesendet. Fehler des Wächters greifen nie in die Regelung ein.
+
+    def _schedule_smartmode_guard(self, now: datetime) -> None:
+        if self._stopping:
+            return
+        for dev in self._devices:
+            if not dev.zensdk_host:
+                continue
+            if dev.sm_task is not None and not dev.sm_task.done():
+                continue
+            if (
+                dev.sm_last_check is not None
+                and (now - dev.sm_last_check).total_seconds() < ZENSDK_GUARD_INTERVAL_S
+            ):
+                continue
+            dev.sm_last_check = now
+            dev.sm_task = self.hass.async_create_background_task(
+                self._smartmode_guard(dev), f"{DOMAIN}_smartmode_guard_{dev.key}"
+            )
+
+    def _zensdk_serial(self, dev: _ZendureDevice) -> str | None:
+        """Seriennummer des Geräts am SOC-Sensor (Geräteregister von zendure_ha)."""
+        if dev.sn is None:
+            soc_entry = er.async_get(self.hass).async_get(dev.soc)
+            if soc_entry is not None and soc_entry.device_id is not None:
+                device = dr.async_get(self.hass).async_get(soc_entry.device_id)
+                if device is not None and device.serial_number:
+                    dev.sn = device.serial_number
+        return dev.sn
+
+    def _smartmode_failed(self, dev: _ZendureDevice, what: str, err: Exception) -> None:
+        dev.sm_fail_count += 1
+        if dev.sm_fail_count >= ZENSDK_FAIL_WARN:
+            self._warn_once(
+                dev.flag("zensdk_unreachable"),
+                "Wächter smartMode Gerät %s: %s fehlgeschlagen (%d-mal in Folge): %r",
+                dev.key, what, dev.sm_fail_count, err,
+            )
+
+    async def _smartmode_guard(self, dev: _ZendureDevice) -> None:
+        session = async_get_clientsession(self.hass)
+        base = f"http://{dev.zensdk_host}/properties"
+        try:
+            async with asyncio.timeout(ZENSDK_TIMEOUT_S):
+                async with session.get(f"{base}/report") as resp:
+                    resp.raise_for_status()
+                    payload = await resp.json(content_type=None)
+            smart_mode = int(payload["properties"]["smartMode"])
+            report_sn = payload.get("sn")
+        except _ZENSDK_ERRORS as err:
+            self._smartmode_failed(dev, "Lesen", err)
+            return
+
+        dev.sm_value = smart_mode
+        dev.sm_last_ok = dt_util.now()
+        dev.sm_fail_count = 0
+        if dev.flag("zensdk_unreachable") in self._err_flags:
+            self._err_flags.discard(dev.flag("zensdk_unreachable"))
+            _LOGGER.warning("Wächter smartMode Gerät %s: wieder erreichbar", dev.key)
+
+        if smart_mode != 0:
+            dev.sm_confirm_pending = False
+            dev.sm_gave_up = False
+            self._err_flags.discard(dev.flag("zensdk_not_applied"))
+            return
+        if self._stopping or dev.sm_gave_up:
+            return
+        if dev.sm_confirm_pending:
+            # Korrektur kam an (success), Gerät meldet trotzdem weiter 0
+            dev.sm_confirm_pending = False
+            dev.sm_gave_up = True
+            self._warn_once(
+                dev.flag("zensdk_not_applied"),
+                "Wächter smartMode Gerät %s: nach der Korrektur weiter 0 – keine weiteren "
+                "Versuche, bis das Gerät 1 meldet", dev.key,
+            )
+            return
+
+        sn = self._zensdk_serial(dev)
+        if not sn:
+            self._warn_once(
+                dev.flag("zensdk_no_sn"),
+                "Wächter smartMode Gerät %s: keine Seriennummer im Geräteregister", dev.key,
+            )
+            return
+        if report_sn and report_sn != sn:
+            self._warn_once(
+                dev.flag("zensdk_sn_mismatch"),
+                "Wächter smartMode Gerät %s: Host %s meldet SN %s, erwartet %s – kein Schreiben",
+                dev.key, dev.zensdk_host, report_sn, sn,
+            )
+            return
+
+        try:
+            async with asyncio.timeout(ZENSDK_TIMEOUT_S):
+                async with session.post(
+                    f"{base}/write", json={"sn": sn, "properties": {"smartMode": 1}}
+                ) as resp:
+                    resp.raise_for_status()
+                    result = await resp.json(content_type=None)
+            if not isinstance(result, dict) or not result.get("success"):
+                raise ValueError(f"Antwort {result!r}")
+        except _ZENSDK_ERRORS as err:
+            self._smartmode_failed(dev, "Schreiben", err)
+            return
+
+        dev.sm_fix_count += 1
+        _LOGGER.warning(
+            "Wächter smartMode Gerät %s: war 0 (Gerät vermutlich neu gestartet), auf 1 gesetzt; "
+            "Sollwerte werden neu gesendet", dev.key,
+        )
+        self._clear_setpoint_markers(dev)
+        # Im nächsten Zyklus erneut lesen, um die Korrektur zu bestätigen
+        dev.sm_confirm_pending = True
+        dev.sm_last_check = None
 
     def _get_price_now(self) -> float | None:
         if self.entities.price_now:
@@ -620,10 +1144,30 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return float(p.price)
         return None
 
-    def _get_soc_limit(self) -> int | None:
-        if not self.entities.soc_limit:
+    def _calibration_info(self, now: datetime) -> tuple[_ZendureDevice | None, datetime | None]:
+        """Fälliges Gerät (Termin binnen CALIBRATION_LEAD_DAYS) mit dem frühesten Termin.
+
+        Höchstens ein Gerät pro Nacht; das zweite folgt in einer späteren Nacht
+        (5 Tage Vorlauf). Ohne Termin (Sensor leer) ist ein Gerät nicht fällig.
+        """
+        best: tuple[_ZendureDevice | None, datetime | None] = (None, None)
+        for dev in self._devices:
+            self._lookup_device_entities(dev)
+            # Offline kann das Gerät nicht laden; die Kalibrier-Regel würde sonst die
+            # ganze Nachtladung blockieren (Ladung nur an dieses Gerät)
+            if dev.health == "offline":
+                continue
+            next_cal = dt_util.parse_datetime(str(self._state(dev.calibration_entity_id) or ""))
+            if next_cal is None or next_cal - now > timedelta(days=CALIBRATION_LEAD_DAYS):
+                continue
+            if best[1] is None or next_cal < best[1]:
+                best = (dev, next_cal)
+        return best
+
+    def _get_soc_limit(self, entity_id: str | None) -> int | None:
+        if not entity_id:
             return None
-        raw = self._state(self.entities.soc_limit)
+        raw = self._state(entity_id)
         val = _to_float(raw, None)
         if val is None:
             return None
@@ -637,9 +1181,12 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         soc: float,
         soc_min: float,
         resume_margin: float,
+        prefix: str = "",
     ) -> bool:
-        """Hysterese für Entlade-Freigabe um soc_min: verhindert Flattern an der SOC_MIN-Grenze."""
-        blocked = bool(self._persist.get("discharge_blocked_by_soc_min", False))
+        """Hysterese für Entlade-Freigabe um soc_min: verhindert Flattern an der SOC_MIN-Grenze.
+
+        Je Gerät (Phase 6); Gerät 1 nutzt die alten Schlüssel (prefix "")."""
+        blocked = bool(self._persist.get(f"{prefix}discharge_blocked_by_soc_min", False))
         effective_resume_soc = float(soc_min) + max(0.0, float(resume_margin))
 
         if float(soc) <= float(soc_min):
@@ -647,8 +1194,8 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elif float(soc) >= effective_resume_soc:
             blocked = False
 
-        self._persist["discharge_blocked_by_soc_min"] = blocked
-        self._persist["discharge_resume_soc"] = effective_resume_soc
+        self._persist[f"{prefix}discharge_blocked_by_soc_min"] = blocked
+        self._persist[f"{prefix}discharge_resume_soc"] = effective_resume_soc
 
         return blocked
 
@@ -991,9 +1538,11 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if action == "charge":
             return AI_STATUS_CHARGE_SURPLUS
         if action == "discharge":
-            if "very_expensive" in reason or "adaptive_peak" in reason or "grid_protect" in reason:
+            # 4.4.21: nur der Sehr-teuer-Zweig heißt "very_expensive_force"; Peak-Fenster
+            # und adaptive Peaks sind teures Entladen (vorher alle drei gleich angezeigt)
+            if "very_expensive" in reason:
                 return AI_STATUS_VERY_EXPENSIVE_FORCE
-            if "price" in reason:
+            if "adaptive_peak" in reason or "grid_protect" in reason or "price" in reason:
                 return AI_STATUS_EXPENSIVE_DISCHARGE
             return AI_STATUS_COVER_DEFICIT
         return AI_STATUS_STANDBY
@@ -1032,15 +1581,15 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _read_sensors(self, now: datetime) -> _CycleState | None:
         """Liest alle Sensoren und baut _CycleState.  Gibt None zurück wenn Pflichtsensoren fehlen."""
-        soc = _to_float(self._state(self.entities.soc), None)
-        pv  = _to_float(self._state(self.entities.pv),  None)
-        if soc is None or pv is None:
+        pv = _to_float(self._state(self.entities.pv), None)
+        if pv is None:
             return None
-
-        soc  = float(soc)
         pv_w = float(pv)
 
-        battery_capacity_kwh = self._get_battery_capacity()
+        agg = self._read_devices(self._get_battery_capacity())
+        if agg is None:
+            return None
+        soc, battery_capacity_kwh = agg
 
         prev_soc  = self._persist.get("prev_soc")
         delta_kwh = 0.0
@@ -1060,6 +1609,23 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         max_charge    = min(float(max_charge),    profile_max_in)
         max_discharge = min(float(max_discharge), profile_max_out)
 
+        # Phase 6: Entlade-Hysterese je Gerät; mitlaufende Obergrenze = Einstellung
+        # (je Gerät) × Zahl der Geräte, die gerade Leistung annehmen. Mit einem
+        # Gerät Faktor 1, Verhalten wie 4.4.22.
+        for dev in self._devices:
+            if dev.soc_val is not None:
+                dev.discharge_blocked = self._update_discharge_resume_hysteresis(
+                    dev.soc_val, float(soc_min), resume_margin, prefix=dev.prefix,
+                )
+        if len(self._devices) > 1:
+            views = self._device_views()
+            f_in  = max(1, sum(1 for v in views if can_charge(v, float(soc_max))))
+            f_out = max(1, sum(1 for v in views if can_discharge(v)))
+            max_charge      *= f_in
+            profile_max_in  *= f_in
+            max_discharge   *= f_out
+            profile_max_out *= f_out
+
         # Teures Fenster wird preis-getrieben aus der Reihe bestimmt (Budget
         # weiter unten). Zeitfenster nur als Fallback ohne Preisdaten.
         protect_start = int(self.runtime_settings.get(SETTING_PEAK_PROTECT_START, DEFAULT_PEAK_PROTECT_START))
@@ -1075,19 +1641,24 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         manual_action = str(self.runtime_mode.get("manual_action", MANUAL_STANDBY))
 
         grid_import, grid_export = self._get_grid()
+        self._grid_valid = self.entities.grid_mode == GRID_MODE_NONE or (
+            grid_import is not None and grid_export is not None
+        )
         if grid_import is None or grid_export is None:
             grid_import = grid_export = 0.0
         grid_import = float(grid_import)
         grid_export = float(grid_export)
-        GRID_EPSILON = 120.0
-        if grid_import > GRID_EPSILON and grid_export > GRID_EPSILON:
+        # Totzone: Bezug unter GRID_EPSILON_IMPORT_W gilt als 0 (ruhige Regelung),
+        # Einspeisung schon ab GRID_EPSILON_EXPORT_W (4.4.24: vorher 120 W, 30.11.
+        # blieben so bis 98 W Einspeisung stehen; der Export-Guard 80 W griff nie)
+        if grid_import > GRID_EPSILON_IMPORT_W and grid_export > GRID_EPSILON_EXPORT_W:
             if grid_import >= grid_export:
                 grid_export = 0.0
             else:
                 grid_import = 0.0
-        if grid_import < GRID_EPSILON:
+        if grid_import < GRID_EPSILON_IMPORT_W:
             grid_import = 0.0
-        if grid_export < GRID_EPSILON:
+        if grid_export < GRID_EPSILON_EXPORT_W:
             grid_export = 0.0
 
         try:
@@ -1118,7 +1689,9 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         wallbox_grid_active  = self._hys_wallbox_grid.update(wallbox_raw, now)
 
-        additional_battery_charge_w    = byd_charge_raw    if byd_charge_active    else 0.0
+        self._update_byd_charge_block(byd_charge_raw, now)
+
+        additional_battery_charge_w   = byd_charge_raw    if byd_charge_active    else 0.0
         additional_battery_discharge_w = byd_discharge_raw if byd_discharge_active else 0.0
         wallbox_active_w               = wallbox_raw if (wallbox_pv_active or wallbox_grid_active) else 0.0
 
@@ -1187,8 +1760,8 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Der Akku deckt die Hauslast, reserviert aber Energie für alle künftigen
         # Stunden, die TEURER sind als jetzt. Reicht die Energie nicht, fließt sie
         # in die teuersten Stunden zuerst (billigere Stunden jetzt aus dem Netz).
-        # In der laufenden Top-Stufe: volle Geräteleistung, ggf. so rationiert,
-        # dass der Akku bis zum Ende der Top-Stufe trägt. Zeitfenster nur Fallback.
+        # In der laufenden Top-Stufe: volle Geräteleistung (keine Rationierung).
+        # Zeitfenster nur Fallback.
         # ------------------------------------------------------------------
         now_h = now.hour + now.minute / 60.0
 
@@ -1235,11 +1808,10 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             grid_protect_active = top_hours > 0.0
 
             if e_avail > reserve_kwh:
+                # Im Top-Fenster volle Geräteleistung, kein Strecken bis Fensterende:
+                # gleicher Preis im ganzen Fenster → gleiche Netzmenge, Strecken
+                # ließe bei geringerer Last nur Rest-Energie nach dem Fenster übrig.
                 cover_cap_w = profile_max_out if grid_protect_active else max_discharge
-                if grid_protect_active:
-                    top_need = _expected_load_w(now.hour) / 1000.0 * top_hours
-                    if e_avail < top_need:   # reicht nicht für das ganze Top-Fenster → strecken
-                        cover_cap_w = min(cover_cap_w, e_avail * 1000.0 / top_hours)
             else:
                 cover_cap_w = 0.0   # für die teureren Stunden aufsparen
         else:
@@ -1251,9 +1823,7 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 rem = 0.0
             reserve_kwh = evening_consumption_w / 1000.0 * rem
             if grid_protect_active:
-                cover_cap_w = profile_max_out
-                if rem > 0 and e_avail < reserve_kwh:
-                    cover_cap_w = min(cover_cap_w, e_avail * 1000.0 / rem)
+                cover_cap_w = profile_max_out   # volle Leistung, kein Strecken (s. o.)
             else:
                 cover_cap_w = max_discharge if e_avail > reserve_kwh else 0.0
 
@@ -1266,8 +1836,9 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elif price_now is None:
             engine_health = "no_current_price"
 
-        battery_raw         = self._state(self.entities.battery_ac_power)
-        battery_power       = float(_to_float(battery_raw, 0.0) or 0.0)
+        battery_power       = sum(
+            float(_to_float(self._state(d.battery_ac_power), 0.0) or 0.0) for d in self._devices
+        )
         battery_discharge_w = max(0.0, battery_power)
         # PalmManiac 4.0.6: AC-Ladeleistung darf nicht als Hauslast gezählt werden
         battery_charge_w    = max(0.0, -battery_power)
@@ -1277,7 +1848,8 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
         season    = self._season_detection(pv_w=pv_w, export_w=grid_export, now=now)
-        soc_limit = self._get_soc_limit()
+        soc_limit = self._aggregate_soc_limit()
+        cal_dev, _cal_ts = self._calibration_info(now)
 
         _nighttime_h   = max(0.0, 5.0 - now.hour - now.minute / 60.0)
         _nighttime_kwh = nighttime_consumption_w / 1000.0 * _nighttime_h
@@ -1336,7 +1908,95 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             grid_protect_active=grid_protect_active,
             cover_cap_w=cover_cap_w,
             cover_breakeven=cover_breakeven,
+            calibration_due=(
+                cal_dev is not None and cal_dev.soc_val is not None and cal_dev.soc_val < 100.0
+            ),
+            calibration_soc=cal_dev.soc_val if cal_dev is not None else None,
+            calibration_capacity_kwh=cal_dev.capacity_kwh if cal_dev is not None else None,
+            calibration_device=cal_dev.key if cal_dev is not None else None,
+            # Offline-Geräte nicht mitzählen: zendure_ha hält deren letzten SoC stehen,
+            # eine Notladung könnte dort nie ankommen und würde alle Regeln sperren.
+            min_device_soc=(
+                min(
+                    (d.soc_val for d in self._devices
+                     if d.soc_val is not None and d.health != "offline"),
+                    default=None,
+                )
+                if len(self._devices) > 1 else None
+            ),
         )
+
+    def _read_devices(self, configured_kwh: float) -> tuple[float, float] | None:
+        """Liest SoC, soc_limit und Kapazität je Gerät; gibt (SoC, Kapazität) der
+        virtuellen Batterie zurück (SoC kapazitätsgewichtet), None ohne SoC.
+
+        Ein Gerät: Kapazität aus der Konfiguration (pack_capacity × battery_packs).
+        Zwei Geräte: je Gerät pack_capacity × pack_num (zendure_ha), ohne Wert der
+        gleiche Anteil der konfigurierten Kapazität. Geräte ohne SoC zählen nicht mit.
+        """
+        pack_kwh = float(_to_float(self.entry.data.get(CONF_PACK_CAPACITY_KWH), 0.0) or 0.0)
+        n = len(self._devices)
+        for dev in self._devices:
+            self._lookup_device_entities(dev)
+            dev.soc_val = _to_float(self._state(dev.soc), None)
+            dev.soc_limit_val = self._get_soc_limit(dev.soc_limit)
+            if n == 1:
+                dev.capacity_kwh = configured_kwh
+                continue
+            packs = _to_float(self._state(dev.pack_num_entity_id), None)
+            dev.capacity_kwh = (
+                pack_kwh * float(packs) if packs and packs > 0 and pack_kwh > 0 else configured_kwh / n
+            )
+        valid = [d for d in self._devices if d.soc_val is not None]
+        if not valid:
+            return None
+        if n == 1:
+            return float(valid[0].soc_val), configured_kwh
+        cap = sum(d.capacity_kwh for d in valid)
+        if cap <= 0:
+            return sum(float(d.soc_val) for d in valid) / len(valid), 0.0
+        return sum(float(d.soc_val) * d.capacity_kwh for d in valid) / cap, cap
+
+    def _aggregate_soc_limit(self) -> int | None:
+        """1/2 nur, wenn alle Geräte es melden; je Gerät steht der Wert in details.devices."""
+        vals = [d.soc_limit_val for d in self._devices]
+        if len(vals) == 1 or all(v is None for v in vals):
+            return vals[0]
+        for limit in (1, 2):
+            if all(v == limit for v in vals):
+                return limit
+        return 0
+
+    def _device_views(self, mode: str = "output", full_power: bool = False) -> list[DeviceView]:
+        """Sicht des Aufteilers je Gerät. Grenze je Gerät: Profil-Maximum, außerdem die
+        Einstellung max. Laden/Entladen (gilt je Gerät), außer im Schutzfenster
+        (full_power, dort volle Geräteleistung wie cover_cap_w)."""
+        profile = self._get_active_profile()
+        if mode == "input":
+            max_w = float(profile.get("MAX_INPUT_W", 2400.0))
+            max_w = min(max_w, self._get_setting(SETTING_MAX_CHARGE, profile.get("MAX_CHARGE_W", DEFAULT_MAX_CHARGE)))
+        else:
+            max_w = float(profile.get("MAX_OUTPUT_W", 2400.0))
+            if not full_power:
+                max_w = min(
+                    max_w,
+                    self._get_setting(SETTING_MAX_DISCHARGE, profile.get("MAX_DISCHARGE_W", DEFAULT_MAX_DISCHARGE)),
+                )
+        views = []
+        for d in self._devices:
+            measured: float | None
+            if d.health == "offline":
+                measured = 0.0
+            else:
+                raw = _to_float(self._state(d.battery_ac_power), None)
+                measured = None if raw is None else max(0.0, float(raw))
+            views.append(DeviceView(
+                key=d.key, soc=d.soc_val, capacity_kwh=d.capacity_kwh,
+                healthy=d.health != "offline", soc_limit=d.soc_limit_val,
+                discharge_blocked=d.discharge_blocked, measured_out_w=measured,
+                max_w=max_w,
+            ))
+        return views
 
     def _build_decision_context(self, state: _CycleState) -> DecisionContext:
         """Baut DecisionContext aus _CycleState."""
@@ -1370,6 +2030,8 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             valley_factor=state.valley_factor,
             very_cheap_price=state.very_cheap_price,
             additional_battery_charge_w=state.additional_battery_charge_w,
+            byd_discharge_block=self._byd_discharge_block,
+            byd_charge_soft_w=self._byd_charge_soft_w,
             additional_battery_discharge_w=state.additional_battery_discharge_w,
             wallbox_active_w=state.wallbox_active_w,
             pv_forecast_kwh=state.pv_forecast_kwh,
@@ -1394,7 +2056,32 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             grid_protect_active=state.grid_protect_active,
             cover_cap_w=state.cover_cap_w,
             cover_breakeven=state.cover_breakeven,
+            calibration_due=state.calibration_due,
+            calibration_soc=state.calibration_soc,
+            calibration_capacity_kwh=state.calibration_capacity_kwh,
+            min_device_soc=state.min_device_soc,
+            night_target_floor_kwh=self._night_target_floor(state.now),
+            zendure_discharge_measured_w=self._measured_discharge_w(),
+            emergency_latched=bool(self._persist.get("emergency_active", False)),
+            prev_reason=self._persist.get("prev_reason"),
         )
+
+    def _measured_discharge_w(self) -> float:
+        """Gemessene Entladeleistung des Zendure (W, ≥ 0) für das Anti-Windup.
+
+        -1, wenn der Sensor fehlt oder keinen Zahlenwert liefert: dann keine Grenze,
+        Verhalten wie vor 4.4.18. Offline (connection_status 0) gilt 0: zendure_ha
+        hält dann den letzten Wert stehen, das Gerät gibt aber nichts Bekanntes ab.
+        """
+        total = 0.0
+        for d in self._devices:
+            if d.health == "offline":
+                continue
+            val = _to_float(self._state(d.battery_ac_power), None)
+            if val is None:
+                return -1.0
+            total += max(0.0, float(val))
+        return total
 
     def _apply_soc_guards(self, decision: DecisionResult, state: _CycleState) -> DecisionResult:
         """Wendet BMS-SoC-Limits und Entlade-Hysterese an.  Aktualisiert state.discharge_blocked_by_soc_min."""
@@ -1404,14 +2091,21 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elif soc_limit == 2 and decision.ac_mode == "output" and float(decision.discharge_w or 0.0) > 0:
             decision = dataclasses.replace(decision, discharge_w=0.0, action="idle", reason="soc_limit_lower")
 
-        blocked = self._update_discharge_resume_hysteresis(
-            soc=state.soc,
-            soc_min=state.soc_min,
-            resume_margin=state.resume_margin,
-        )
+        # Hysterese je Gerät (in _read_sensors aktualisiert); gesperrt erst, wenn kein
+        # Gerät mehr entladen darf. Mit einem Gerät wie bisher.
+        with_soc = [d for d in self._devices if d.soc_val is not None]
+        blocked = bool(with_soc) and all(d.discharge_blocked for d in with_soc)
         state.discharge_blocked_by_soc_min = blocked
         if decision.ac_mode == "output" and blocked:
             decision = dataclasses.replace(decision, discharge_w=0.0, action="idle", reason="soc_min_resume_block")
+
+        # Ohne gültigen Netzwert nicht entladen: der Wert würde sonst als 0 W
+        # angenommen und der letzte Sollwert ungeregelt weitergefahren.
+        if self._grid_valid:
+            self._err_flags.discard("grid_stale")
+        elif decision.ac_mode == "output" and float(decision.discharge_w or 0.0) > 0:
+            self._warn_once("grid_stale", "Netzzähler fehlt oder ist älter als %d s — Entladung auf 0", GRID_MAX_AGE_S)
+            decision = dataclasses.replace(decision, discharge_w=0.0, action="idle", reason="grid_meter_stale")
 
         return decision
 
@@ -1461,19 +2155,75 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if remaining <= 0:
                     self._persist["trade_avg_charge_price"] = None
 
-    async def _apply_setpoints(self, decision: DecisionResult, now: datetime) -> tuple[str, float, float]:
-        """Setzt Zendure-Sollwerte und gibt (ac_mode, in_w, out_w) zurück."""
+    async def _apply_setpoints(
+        self, decision: DecisionResult, now: datetime, state: _CycleState
+    ) -> tuple[str, float, float]:
+        """Teilt den Sollwert auf die Geräte auf, setzt ihn und gibt (ac_mode, in_w, out_w)
+        als Summe zurück. Beide Geräte immer im selben AC-Modus."""
         ac_mode = ZENDURE_MODE_INPUT if decision.ac_mode == "input" else ZENDURE_MODE_OUTPUT
-        in_w    = float(decision.charge_w)    if ac_mode == ZENDURE_MODE_INPUT  else 0.0
-        out_w   = float(decision.discharge_w) if ac_mode == ZENDURE_MODE_OUTPUT else 0.0
+        total_in  = float(decision.charge_w)    if ac_mode == ZENDURE_MODE_INPUT  else 0.0
+        total_out = float(decision.discharge_w) if ac_mode == ZENDURE_MODE_OUTPUT else 0.0
 
-        # Zendure requires output_limit=0 before AC input
-        if ac_mode == ZENDURE_MODE_INPUT and self._persist.get("last_set_output_w", 0) != 0:
-            await self._set_output_limit(0)
+        # Idle: AC-Modus halten statt umschalten. Die Engine kodiert Idle als
+        # "input" mit 0 W; das Umschalten kostete rund 400 Moduswechsel pro Tag.
+        # Maßgeblich ist Gerät 1.
+        if total_in <= 0.0 and total_out <= 0.0:
+            current = self._state(self._devices[0].ac_mode)
+            if current in (ZENDURE_MODE_INPUT, ZENDURE_MODE_OUTPUT):
+                ac_mode = current
 
-        await self._set_ac_mode(ac_mode)
-        await self._set_input_limit(in_w)
-        await self._set_output_limit(out_w)
+        # Aufteilen. Kalibrierung: nur das fällige Gerät, bis 100 %. Notladung: nur
+        # Geräte unter der Freigabeschwelle. Ein Gerät allein lädt bis 100 % (die
+        # Engine entscheidet), mit zwei Geräten jedes nur bis soc_max.
+        only: set[str] | None = None
+        charge_limit = float(state.soc_max)
+        if decision.reason == "night_charge_calibration" and state.calibration_device:
+            only = {state.calibration_device}
+            charge_limit = 100.0
+        elif decision.action == "emergency":
+            low = {
+                d.key for d in self._devices
+                if d.soc_val is not None and d.health != "offline"
+                and d.soc_val < state.emergency_soc + EMERGENCY_RELEASE_MARGIN
+            }
+            only = low or None
+        if len(self._devices) == 1 or state.ai_mode == AI_MODE_MANUAL:
+            charge_limit = 100.0
+        mode = "input" if ac_mode == ZENDURE_MODE_INPUT else "output"
+        shares, self._split_single = split_power(
+            total_in if mode == "input" else total_out,
+            mode,
+            self._device_views(mode, full_power=bool(state.grid_protect_active)),
+            soc_min=float(state.soc_min),
+            soc_max=charge_limit,
+            prev_single=self._split_single,
+            only=only,
+            # Anti-Windup je Gerät nur mit zwei Geräten (ein Gerät: Engine wie 4.4.22)
+            step_up_w=(
+                float(state.profile.get("MAX_STEP_UP", 550.0)) if len(self._devices) > 1 else None
+            ),
+        )
+
+        # Zuerst die Geräte, deren Sollwert sinkt, dann die, deren Sollwert steigt:
+        # bei einer Übergabe zwischen den Geräten entsteht so keine Spitze.
+        def _change(dev: _ZendureDevice) -> float:
+            key = "last_set_input_w" if mode == "input" else "last_set_output_w"
+            last = self._persist.get(dev.pkey(key))
+            return shares[dev.key] - float(last or 0)
+
+        for dev in sorted(self._devices, key=_change):
+            dev_in  = shares[dev.key] if mode == "input"  else 0
+            dev_out = shares[dev.key] if mode == "output" else 0
+            # Zendure requires output_limit=0 before AC input
+            if ac_mode == ZENDURE_MODE_INPUT and self._persist.get(dev.pkey("last_set_output_w"), 0) != 0:
+                await self._set_output_limit(dev, 0)
+            await self._set_ac_mode(dev, ac_mode)
+            await self._set_input_limit(dev, dev_in)
+            await self._set_output_limit(dev, dev_out)
+            dev.set_in_w, dev.set_out_w = dev_in, dev_out
+
+        in_w  = float(sum(d.set_in_w for d in self._devices))
+        out_w = float(sum(d.set_out_w for d in self._devices))
 
         if ac_mode == ZENDURE_MODE_INPUT and in_w > 0.0:
             self._persist["power_state"] = "charging"
@@ -1529,6 +2279,29 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "profile_max_input_w": state.profile_max_in,
             "profile_max_output_w": state.profile_max_out,
             "soc_limit": state.soc_limit,
+            "device_health": self._device_health,
+            "zensdk_smart_mode": self._devices[0].sm_value,
+            "devices": [
+                {
+                    "key": d.key,
+                    "soc": d.soc_val,
+                    "capacity_kwh": round(d.capacity_kwh, 2),
+                    "soc_limit": d.soc_limit_val,
+                    "health": d.health,
+                    "discharge_blocked": d.discharge_blocked,
+                    "set_input_w": d.set_in_w,
+                    "set_output_w": d.set_out_w,
+                    "smart_mode": d.sm_value,
+                    "next_calibration": self._state(d.calibration_entity_id),
+                }
+                for d in self._devices
+            ],
+            "split_single_device": self._split_single,
+            "calibration_device": state.calibration_device,
+            "grid_meter_valid": self._grid_valid,
+            "grid_source": self._grid_source or "base",
+            "byd_discharge_block": self._byd_discharge_block,
+            "byd_charge_soft_w": int(round(self._byd_charge_soft_w, 0)),
             "additional_battery_charge_w": int(round(state.additional_battery_charge_w, 0)),
             "additional_battery_discharge_w": int(round(state.additional_battery_discharge_w, 0)),
             "wallbox_active_w": int(round(state.wallbox_active_w, 0)),
@@ -1567,6 +2340,8 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
         _np = self._persist.get("night_plan", {})
+        _ns = self._persist.get("night_summary", {"charged": False, "paused": False})
+        _night_traffic_light = "green" if _ns.get("charged") else "yellow" if _ns.get("paused") else "red"
         _z_usable_rt  = max(0.0, (ctx.soc - ctx.soc_min) / 100.0 * ctx.battery_capacity_kwh)
         _byd_usable_rt = (
             max(0.0, ctx.additional_battery_soc / 100.0 * ctx.additional_battery_capacity_kwh)
@@ -1597,14 +2372,18 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "current_valley_threshold": state.current_valley_threshold,
             "engine_health": state.engine_health,
             # Nachtladung Transparenz-Sensoren (v3.2)
-            "night_charge_status": _np.get("status", "inactive"),
+            # 4.4.21: außerhalb des GO-Fensters "inactive" statt des letzten Nachtstatus
+            "night_charge_status": _np.get("status", "inactive") if 0 <= ctx.now.hour < 5 else "inactive",
             "night_charge_pv_kwh": _np.get("pv_kwh"),
             "night_charge_byd_target_soc": _np.get("byd_ziel_soc"),
             "night_charge_byd_kwh": _np.get("byd_laden_kwh"),
             "night_charge_zendure_target_soc": _np.get("zendure_ziel_soc"),
             "night_charge_zendure_kwh": _np.get("zendure_laden_kwh"),
+            "night_traffic_light": _night_traffic_light,
             "total_available_kwh": total_available_kwh,
             "night_plan": _np,
+            "night_last": self._persist.get("night_last"),
+            "night_log": list(self._persist.get("night_log", [])),
             # Punkt 1: Night-Assessment Transparenz-Sensoren (v4.3)
             "night_assessment_projected_at_5": (
                 round(self._night_controller.last_assessment.projected_at_5, 3)
@@ -1614,6 +2393,7 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 round(self._night_controller.last_assessment.battery_at_18, 3)
                 if self._night_controller.last_assessment is not None else None
             ),
+            "night_target_floor": self._persist.get("night_target_floor"),
             "night_assessment_charge_needed_kwh": (
                 round(self._night_controller.last_assessment.charge_needed_kwh, 3)
                 if self._night_controller.last_assessment is not None else None
@@ -1635,7 +2415,12 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:
+            if self._stopping:
+                return self.data or self._sensor_invalid_payload()
+
             now   = dt_util.now()
+            self._update_device_health()
+            self._schedule_smartmode_guard(now)
             state = self._read_sensors(now)
             if state is None:
                 return self._sensor_invalid_payload()
@@ -1648,9 +2433,11 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ctx.night_charge_required = self._night_controller.last_assessment.charge_needed_kwh >= 0.2
             else:
                 ctx.night_charge_required = False
+            self._update_night_target_floor(now)
 
             # BMS SoC-Limits + Entlade-Hysterese — muss vor _byd.update() liegen
             decision = self._apply_soc_guards(engine_decision, state)
+            decision = self._hold_ramp_on_slow_meter(decision)
 
             # BYD Nachtladung — Fehler hier dürfen den Zendure-Zyklus nicht stoppen
             if state.pv_forecast_enabled:
@@ -1667,6 +2454,16 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     or self._persist.get("byd_discharge_paused") != self._byd.discharge_paused
                 ):
                     await self._save()
+
+            # Nacht-Protokoll für die Rückschau (Dashboard bis 12 Uhr)
+            if 0 <= now.hour < 5:
+                self._byd.log_night_event(now, decision.reason)
+
+            # Ampel-Zusammenfassung: Zendure-Entladepause während der Nacht (GO-Fenster)
+            # erkennen. "night_summary" existiert nur während einer aktiven Nacht
+            # (siehe byd_manager._calc_targets); außerhalb ist decision.reason irrelevant.
+            if "night_summary" in self._persist and decision.reason in _NIGHT_PAUSE_REASONS:
+                self._persist["night_summary"]["paused"] = True
 
             # Profit-Tracking — reine Analytik, nicht zyklus-kritisch
             try:
@@ -1688,9 +2485,21 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             self._persist["prev_charge_w"]    = _engine_charge_w if _engine_charge_w > 0 else _final_charge_w
             self._persist["prev_discharge_w"] = float(decision.discharge_w or 0.0)
+            # 4.4.21: Notlade-Hysterese und Herkunft der Ladeleistung (PvRule)
+            self._persist["emergency_active"] = engine_decision.action == "emergency"
+            self._persist["prev_reason"] = engine_decision.reason
 
             # Sollwerte setzen
-            ac_mode, in_w, out_w = await self._apply_setpoints(decision, now)
+            ac_mode, in_w, out_w = await self._apply_setpoints(decision, now, state)
+            # Phase 6: Basis des Entladereglers ist die tatsächlich verteilte Summe
+            # (Grenzen je Gerät können sie unter den Engine-Wert drücken → kein Windup).
+            # Mit einem Gerät gleich dem Engine-Wert (höchstens 2400 W).
+            if len(self._devices) > 1 and ac_mode == ZENDURE_MODE_OUTPUT:
+                self._persist["prev_discharge_w"] = out_w
+            # Ebenso beim Laden (Kalibrierung/Notladung nur an ein Gerät); ein kurzes
+            # Veto (0 W) behält den Engine-Wert wie bisher
+            elif len(self._devices) > 1 and ac_mode == ZENDURE_MODE_INPUT and in_w > 0:
+                self._persist["prev_charge_w"] = in_w
 
             # Persist + save (verzögert, max. 1 Write/min)
             self._persist["debug"]   = "OK"

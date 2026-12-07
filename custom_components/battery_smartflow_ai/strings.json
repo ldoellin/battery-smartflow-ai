@@ -6,7 +6,8 @@
       "already_configured": "Gerät ist bereits konfiguriert"
     },
     "error": {
-      "grid_split_missing": "Bei \"Zwei Sensoren\" müssen Bezug und Einspeisung beide ausgewählt werden."
+      "grid_split_missing": "Bei \"Zwei Sensoren\" müssen Bezug und Einspeisung beide ausgewählt werden.",
+      "device_2_incomplete": "Gerät 2 ist unvollständig: SoC, AC-Modus, Lade- und Entladelimit sowie AC-Leistung müssen alle ausgefüllt sein (oder alle leer)."
     },
     "step": {
       "user": {

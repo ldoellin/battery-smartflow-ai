@@ -132,7 +132,8 @@ SF2400AC_PROFILE = {
     "MAX_INPUT_W": 2400.0,
     "MAX_OUTPUT_W": 2400.0,
     # --- Effizienz (für Break-Even-Berechnung EnWG 14a) ---
-    "ROUND_TRIP_EFFICIENCY": 0.92,
+    # 4.4.21: gemessen 78,4 % (aggr_discharge / aggr_charge, SF1, Stand 29.11.2026)
+    "ROUND_TRIP_EFFICIENCY": 0.80,
 }
 
 SF1600AC_PROFILE = {

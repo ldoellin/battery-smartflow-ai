@@ -4,6 +4,7 @@ import logging
 
 import homeassistant.helpers.config_validation as cv
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN, PLATFORMS
@@ -25,6 +26,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = ZendureSmartFlowCoordinator(hass, entry)
     await coordinator._load()
     hass.data[DOMAIN][entry.entry_id] = coordinator
+
+    # Geordneter HA-Stop: Entladung auf 0, solange die Service-Calls noch laufen
+    entry.async_on_unload(
+        hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, coordinator.async_safe_stop)
+    )
 
     await coordinator.async_config_entry_first_refresh()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

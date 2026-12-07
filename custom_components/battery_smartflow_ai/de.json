@@ -313,6 +313,7 @@
           "summer_cover_deficit": "Sommer: Entladen (Hauslast decken)",
           "valley_boost_charge": "Laden (Günstiger Nachtstrom)",
           "night_charge_go_window": "Nachtladung: Günstiges Fenster aktiv",
+          "night_charge_calibration": "Nachtladung: SoC-Kalibrierung (Laden auf 100 %)",
           "night_charge_pause": "Nachtladung: Entladung pausiert",
           "night_charge_byd_discharging": "Nachtladung: BYD entlädt (Laden gesperrt)",
           "bridge_reserve_block": "Entladung pausiert (Brückenreserve-Schutz)"
@@ -354,6 +355,14 @@
       "night_charge_byd_kwh": { "name": "Nachtladung BYD Ladung" },
       "night_charge_zendure_target_soc": { "name": "Nachtladung Zendure Ziel-SoC" },
       "night_charge_zendure_kwh": { "name": "Nachtladung Zendure Ladung" },
+      "night_traffic_light": {
+        "name": "Nachtladung Ampel",
+        "state": {
+          "green": "Grün – geladen",
+          "yellow": "Gelb – nur pausiert",
+          "red": "Rot – nicht geladen"
+        }
+      },
       "total_available_kwh": { "name": "Verfügbare Energie (Gesamt)" }
     }
   }

@@ -313,6 +313,7 @@
           "summer_cover_deficit": "Summer: discharging (covering house load)",
           "valley_boost_charge": "Charging (cheap night power)",
           "night_charge_go_window": "Night charge: cheap window active",
+          "night_charge_calibration": "Night charge: SoC calibration (charge to 100 %)",
           "night_charge_pause": "Night charge: discharge paused",
           "night_charge_byd_discharging": "Night charge: BYD discharging (charging blocked)",
           "bridge_reserve_block": "Discharge paused (bridge reserve protection)"
@@ -354,6 +355,14 @@
       "night_charge_byd_kwh": { "name": "Night charge BYD energy" },
       "night_charge_zendure_target_soc": { "name": "Night charge Zendure target SoC" },
       "night_charge_zendure_kwh": { "name": "Night charge Zendure energy" },
+      "night_traffic_light": {
+        "name": "Night charge traffic light",
+        "state": {
+          "green": "Green – charged",
+          "yellow": "Yellow – paused only",
+          "red": "Red – not charged"
+        }
+      },
       "total_available_kwh": { "name": "Total available energy" }
     }
   }

@@ -19,6 +19,9 @@ class PowerContext:
 
     profile: dict
 
+    # Gemessene Entladeleistung des Geräts (W). None = unbekannt → keine Anti-Windup-Grenze
+    measured_discharge_w: float | None = None
+
 
 class PowerController:
 
@@ -62,6 +65,17 @@ class PowerController:
         elif err < -DEADBAND:
             step = min(MAX_STEP_DOWN, max(60.0, KP_DOWN * abs(err)))
             out_w -= step
+
+        # Anti-Windup (4.4.18): Gibt das Gerät weniger ab als das Limit (aus, neu
+        # gestartet, Akku leer, eigene Begrenzung), liegt das Limit höchstens
+        # MAX_STEP_UP über der gemessenen Abgabe – auch im Totband, wenn der BYD die
+        # Lücke deckt. Sonst läuft das Limit hoch bzw. bleibt hoch stehen und das Gerät
+        # gibt beim Wiederanlauf sofort alles ab (26.11.: 2400 W, 573 W Einspeisung).
+        # Spielraum MAX_STEP_UP statt des aktuellen Schritts: Hinkt die Messung einen
+        # Takt hinter einer Erhöhung her, bleibt das Limit stehen statt zu fallen.
+        measured = ctx.measured_discharge_w
+        if measured is not None and measured >= 0.0:
+            out_w = min(out_w, measured + MAX_STEP_UP)
 
         out_w = max(0.0, min(float(ctx.max_discharge_w), out_w))
 

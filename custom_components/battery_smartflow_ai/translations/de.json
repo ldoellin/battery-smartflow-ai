@@ -35,7 +35,16 @@
           "grid_mode": "Netzmessung",
           "grid_power_entity": "Netzleistung (Single)",
           "grid_import_entity": "Netzbezug (Split)",
-          "grid_export_entity": "Netzeinspeisung (Split)"
+          "grid_export_entity": "Netzeinspeisung (Split)",
+          "grid_fast_entity": "Schneller Netzsensor (optional)",
+          "zensdk_host": "zenSDK-Host (optional)",
+          "soc_entity_2": "Gerät 2: SoC-Sensor",
+          "ac_mode_entity_2": "Gerät 2: AC-Modus (select)",
+          "input_limit_entity_2": "Gerät 2: Input-Limit (number)",
+          "output_limit_entity_2": "Gerät 2: Output-Limit (number)",
+          "battery_ac_power_entity_2": "Gerät 2: Batterieleistung (+ Entladen / − Laden)",
+          "soc_limit_entity_2": "Gerät 2: SoC-Limit-Sensor (optional)",
+          "zensdk_host_2": "Gerät 2: zenSDK-Host (optional)"
         },
         "data_description": {
           "device_profile": "Wähle das passende Geräteprofil für dein Zendure-System. Die Regelparameter werden automatisch angepasst.",
@@ -74,12 +83,23 @@
         "data": {
           "grid_power_entity": "Netzleistung (Single)",
           "grid_import_entity": "Netzbezug (Split)",
-          "grid_export_entity": "Netzeinspeisung (Split)"
+          "grid_export_entity": "Netzeinspeisung (Split)",
+          "grid_fast_entity": "Schneller Netzsensor (optional)",
+          "zensdk_host": "zenSDK-Host (optional)",
+          "soc_entity_2": "Gerät 2: SoC-Sensor",
+          "ac_mode_entity_2": "Gerät 2: AC-Modus (select)",
+          "input_limit_entity_2": "Gerät 2: Input-Limit (number)",
+          "output_limit_entity_2": "Gerät 2: Output-Limit (number)",
+          "battery_ac_power_entity_2": "Gerät 2: Batterieleistung (+ Entladen / − Laden)",
+          "soc_limit_entity_2": "Gerät 2: SoC-Limit-Sensor (optional)",
+          "zensdk_host_2": "Gerät 2: zenSDK-Host (optional)"
         },
         "data_description": {
           "grid_power_entity": "Ein einzelner Sensor mit positiver Leistung bei Bezug und negativer bei Einspeisung.",
           "grid_import_entity": "Sensor mit aktueller Netzbezugsleistung in Watt.",
-          "grid_export_entity": "Sensor mit aktueller Netzeinspeisung in Watt."
+          "grid_export_entity": "Sensor mit aktueller Netzeinspeisung in Watt.",
+          "grid_fast_entity": "Schnell meldender Sensor am Hauptzähler (positiv = Bezug, negativ = Einspeisung). Hat Vorrang, solange er höchstens 20 s alt ist; sonst gelten die Sensoren oben.",
+          "zensdk_host": "IP-Adresse des Zendure-Geräts (lokale zenSDK-Schnittstelle). Aktiviert den Wächter, der smartMode auf 1 hält, damit das Gerät nicht ins Flash schreibt. Leer = Wächter aus."
         }
       },
       "reconfigure": {
@@ -113,7 +133,16 @@
           "grid_mode": "Netzmessung",
           "grid_power_entity": "Netzleistung (Single)",
           "grid_import_entity": "Netzbezug (Split)",
-          "grid_export_entity": "Netzeinspeisung (Split)"
+          "grid_export_entity": "Netzeinspeisung (Split)",
+          "grid_fast_entity": "Schneller Netzsensor (optional)",
+          "zensdk_host": "zenSDK-Host (optional)",
+          "soc_entity_2": "Gerät 2: SoC-Sensor",
+          "ac_mode_entity_2": "Gerät 2: AC-Modus (select)",
+          "input_limit_entity_2": "Gerät 2: Input-Limit (number)",
+          "output_limit_entity_2": "Gerät 2: Output-Limit (number)",
+          "battery_ac_power_entity_2": "Gerät 2: Batterieleistung (+ Entladen / − Laden)",
+          "soc_limit_entity_2": "Gerät 2: SoC-Limit-Sensor (optional)",
+          "zensdk_host_2": "Gerät 2: zenSDK-Host (optional)"
         },
         "data_description": {
           "device_profile": "Wähle das passende Geräteprofil für dein Zendure-System. Das Profil enthält abgestimmte Regelparameter.",
@@ -143,7 +172,9 @@
           "grid_mode": "Wähle, wie dein Netzverbrauch gemessen wird.",
           "grid_power_entity": "Ein einzelner Sensor mit positiver Leistung bei Netzbezug und negativer bei Einspeisung.",
           "grid_import_entity": "Sensor mit aktueller Netzbezugsleistung in Watt.",
-          "grid_export_entity": "Sensor mit aktueller Netzeinspeisung in Watt."
+          "grid_export_entity": "Sensor mit aktueller Netzeinspeisung in Watt.",
+          "grid_fast_entity": "Schnell meldender Sensor am Hauptzähler (positiv = Bezug, negativ = Einspeisung). Hat Vorrang, solange er höchstens 20 s alt ist; sonst gelten die Sensoren oben.",
+          "zensdk_host": "IP-Adresse des Zendure-Geräts (lokale zenSDK-Schnittstelle). Aktiviert den Wächter, der smartMode auf 1 hält, damit das Gerät nicht ins Flash schreibt. Leer = Wächter aus."
         }
       },
       "reconfigure_grid": {
@@ -152,17 +183,30 @@
         "data": {
           "grid_power_entity": "Netzleistung (Single)",
           "grid_import_entity": "Netzbezug (Split)",
-          "grid_export_entity": "Netzeinspeisung (Split)"
+          "grid_export_entity": "Netzeinspeisung (Split)",
+          "grid_fast_entity": "Schneller Netzsensor (optional)",
+          "zensdk_host": "zenSDK-Host (optional)",
+          "soc_entity_2": "Gerät 2: SoC-Sensor",
+          "ac_mode_entity_2": "Gerät 2: AC-Modus (select)",
+          "input_limit_entity_2": "Gerät 2: Input-Limit (number)",
+          "output_limit_entity_2": "Gerät 2: Output-Limit (number)",
+          "battery_ac_power_entity_2": "Gerät 2: Batterieleistung (+ Entladen / − Laden)",
+          "soc_limit_entity_2": "Gerät 2: SoC-Limit-Sensor (optional)",
+          "zensdk_host_2": "Gerät 2: zenSDK-Host (optional)"
         },
         "data_description": {
           "grid_power_entity": "Ein einzelner Sensor mit positiver Leistung bei Bezug und negativer bei Einspeisung.",
           "grid_import_entity": "Sensor mit aktueller Netzbezugsleistung in Watt.",
-          "grid_export_entity": "Sensor mit aktueller Netzeinspeisung in Watt."
+          "grid_export_entity": "Sensor mit aktueller Netzeinspeisung in Watt.",
+          "grid_fast_entity": "Schnell meldender Sensor am Hauptzähler (positiv = Bezug, negativ = Einspeisung). Hat Vorrang, solange er höchstens 20 s alt ist; sonst gelten die Sensoren oben.",
+          "zensdk_host": "IP-Adresse des Zendure-Geräts (lokale zenSDK-Schnittstelle). Aktiviert den Wächter, der smartMode auf 1 hält, damit das Gerät nicht ins Flash schreibt. Leer = Wächter aus."
         }
       }
+    },
+    "error": {
+      "device_2_incomplete": "Gerät 2 ist unvollständig: SoC, AC-Modus, Lade- und Entladelimit sowie AC-Leistung müssen alle ausgefüllt sein (oder alle leer)."
     }
   },
-
   "entity": {
     "select": {
       "ai_mode": {
@@ -192,37 +236,80 @@
         }
       }
     },
-
     "number": {
-      "battery_packs": { "name": "Anzahl Akku-Packs" },
-      "soc_min": { "name": "SoC Minimum" },
-      "soc_max": { "name": "SoC Maximum" },
-      "max_charge": { "name": "Max. Ladeleistung" },
-      "max_discharge": { "name": "Max. Entladeleistung" },
-      "emergency_charge": { "name": "Notladeleistung" },
-      "emergency_soc": { "name": "Notladung ab SoC" },
-      "very_expensive_threshold": { "name": "Sehr-teuer-Schwelle" },
-      "profit_margin_pct": { "name": "Gewinnmarge (%)" },
-      "peak_factor": { "name": "Peak-Faktor" },
-      "valley_factor": { "name": "Tal-Faktor" },
-      "very_cheap_price": { "name": "Sehr-günstig-Schwelle (€/kWh)" },
-      "daytime_consumption_w": { "name": "Tagesverbrauch (W)" },
-      "nighttime_consumption_w": { "name": "Nachtverbrauch (W)" },
-      "evening_consumption_w": { "name": "Abendverbrauch (W)" },
-      "pv_optimism_factor": { "name": "PV-Optimismus-Faktor" }
+      "battery_packs": {
+        "name": "Anzahl Akku-Packs"
+      },
+      "soc_min": {
+        "name": "SoC Minimum"
+      },
+      "soc_max": {
+        "name": "SoC Maximum"
+      },
+      "max_charge": {
+        "name": "Max. Ladeleistung"
+      },
+      "max_discharge": {
+        "name": "Max. Entladeleistung"
+      },
+      "emergency_charge": {
+        "name": "Notladeleistung"
+      },
+      "emergency_soc": {
+        "name": "Notladung ab SoC"
+      },
+      "very_expensive_threshold": {
+        "name": "Sehr-teuer-Schwelle"
+      },
+      "profit_margin_pct": {
+        "name": "Gewinnmarge (%)"
+      },
+      "peak_factor": {
+        "name": "Peak-Faktor"
+      },
+      "valley_factor": {
+        "name": "Tal-Faktor"
+      },
+      "very_cheap_price": {
+        "name": "Sehr-günstig-Schwelle (€/kWh)"
+      },
+      "daytime_consumption_w": {
+        "name": "Tagesverbrauch (W)"
+      },
+      "nighttime_consumption_w": {
+        "name": "Nachtverbrauch (W)"
+      },
+      "evening_consumption_w": {
+        "name": "Abendverbrauch (W)"
+      },
+      "pv_optimism_factor": {
+        "name": "PV-Optimismus-Faktor"
+      }
     },
-
     "switch": {
-      "pv_forecast_enabled": { "name": "PV-Nachtladung" },
-      "wallbox_block_enabled": { "name": "Entladung bei Schnellladen verhindern" }
+      "pv_forecast_enabled": {
+        "name": "PV-Nachtladung"
+      },
+      "wallbox_block_enabled": {
+        "name": "Entladung bei Schnellladen verhindern"
+      }
     },
-
     "sensor": {
-      "device_profile": { "name": "Aktives Geräteprofil" },
-      "adaptive_peak_active": { "name": "Adaptiver Peak erkannt" },
-      "price_daily_average": { "name": "Ø Tagespreis" },
-      "current_peak_threshold": { "name": "Aktuelle Peak-Schwelle" },
-      "current_valley_threshold": { "name": "Aktuelle Tal-Schwelle" },
+      "device_profile": {
+        "name": "Aktives Geräteprofil"
+      },
+      "adaptive_peak_active": {
+        "name": "Adaptiver Peak erkannt"
+      },
+      "price_daily_average": {
+        "name": "Ø Tagespreis"
+      },
+      "current_peak_threshold": {
+        "name": "Aktuelle Peak-Schwelle"
+      },
+      "current_valley_threshold": {
+        "name": "Aktuelle Tal-Schwelle"
+      },
       "engine_health": {
         "name": "Engine-Status",
         "state": {
@@ -316,16 +403,27 @@
           "summer_cover_deficit": "Sommer: Entladen (Hauslast decken)",
           "valley_boost_charge": "Laden (Günstiger Nachtstrom)",
           "night_charge_go_window": "Nachtladung: Günstiges Fenster aktiv",
+          "night_charge_calibration": "Nachtladung: SoC-Kalibrierung (Laden auf 100 %)",
           "night_charge_pause": "Nachtladung: Entladung pausiert",
           "night_charge_byd_discharging": "Nachtladung: BYD entlädt (Laden gesperrt)",
           "bridge_reserve_block": "Entladung pausiert (Brückenreserve-Schutz)"
         }
       },
-      "next_action_time": { "name": "Startzeit nächste Aktion" },
-      "house_load": { "name": "Hauslast" },
-      "price_now": { "name": "Aktueller Strompreis" },
-      "avg_charge_price": { "name": "Ø Ladepreis Akku" },
-      "profit_eur": { "name": "Ersparnis / Gewinn (gesamt)" },
+      "next_action_time": {
+        "name": "Startzeit nächste Aktion"
+      },
+      "house_load": {
+        "name": "Hauslast"
+      },
+      "price_now": {
+        "name": "Aktueller Strompreis"
+      },
+      "avg_charge_price": {
+        "name": "Ø Ladepreis Akku"
+      },
+      "profit_eur": {
+        "name": "Ersparnis / Gewinn (gesamt)"
+      },
       "night_charge_status": {
         "name": "Nachtladung Status",
         "state": {
@@ -336,12 +434,35 @@
           "inactive": "Inaktiv"
         }
       },
-      "night_charge_pv_kwh": { "name": "Nachtladung PV-Prognose" },
-      "night_charge_byd_target_soc": { "name": "Nachtladung BYD Ziel-SoC" },
-      "night_charge_byd_kwh": { "name": "Nachtladung BYD Ladung" },
-      "night_charge_zendure_target_soc": { "name": "Nachtladung Zendure Ziel-SoC" },
-      "night_charge_zendure_kwh": { "name": "Nachtladung Zendure Ladung" },
-      "total_available_kwh": { "name": "Verfügbare Energie (Gesamt)" },
+      "night_charge_pv_kwh": {
+        "name": "Nachtladung PV-Prognose"
+      },
+      "night_charge_byd_target_soc": {
+        "name": "Nachtladung BYD Ziel-SoC"
+      },
+      "night_charge_byd_kwh": {
+        "name": "Nachtladung BYD Ladung"
+      },
+      "night_charge_zendure_target_soc": {
+        "name": "Nachtladung Zendure Ziel-SoC"
+      },
+      "night_charge_zendure_kwh": {
+        "name": "Nachtladung Zendure Ladung"
+      },
+      "night_traffic_light": {
+        "name": "Nachtladung Ampel",
+        "state": {
+          "green": "Grün – geladen",
+          "yellow": "Gelb – nur pausiert",
+          "red": "Rot – nicht geladen"
+        }
+      },
+      "total_available_kwh": {
+        "name": "Verfügbare Energie (Gesamt)"
+      },
+      "zensdk_smart_mode": {
+        "name": "zenSDK smartMode"
+      },
       "next_action_state": {
         "name": "Nächste Aktion",
         "state": {
@@ -355,11 +476,21 @@
           "emergency_charge": "Notladung"
         }
       },
-      "profit_today_eur": { "name": "Tagesersparnis" },
-      "night_break_even_price": { "name": "Nachtladung Break-Even" },
-      "night_assessment_projected_at_5": { "name": "Nachtbewertung: PV um 5 Uhr" },
-      "night_assessment_battery_at_18": { "name": "Nachtbewertung: Batterie um 18 Uhr" },
-      "night_assessment_charge_needed_kwh": { "name": "Nachtbewertung: Benötigte Ladung" }
+      "profit_today_eur": {
+        "name": "Tagesersparnis"
+      },
+      "night_break_even_price": {
+        "name": "Nachtladung Break-Even"
+      },
+      "night_assessment_projected_at_5": {
+        "name": "Nachtbewertung: PV um 5 Uhr"
+      },
+      "night_assessment_battery_at_18": {
+        "name": "Nachtbewertung: Batterie um 18 Uhr"
+      },
+      "night_assessment_charge_needed_kwh": {
+        "name": "Nachtbewertung: Benötigte Ladung"
+      }
     }
   }
 }
